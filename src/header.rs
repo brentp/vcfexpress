@@ -1,23 +1,86 @@
-use mlua::{AnyUserData, Lua, MetaMethod, UserDataFields, UserDataMethods};
+//! JavaScript bindings for `rust_htslib::bcf::header::HeaderView`.
+
+use core::ffi::c_void;
+use jsc::{
+    kJSPropertyAttributeNone, make_array_from_iter, make_empty_object, make_null, make_string,
+    make_undefined, private_of_class, set_property, throw_error, value_to_string,
+    value_to_string_map, value_to_string_vec, JSClassDefinition, JSContextRef, JSGlobalContextRef,
+    JSObjectRef, JSStaticFunction, JSStaticValue, JSStringRef, JSType, JSValueRef, JsClass,
+    LazyClass, ProtectedObject,
+};
 use rust_htslib::bcf::header::{Header, HeaderView};
 use rust_htslib::bcf::HeaderRecord;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::ptr;
+
+/// Pointer + mutability flag + cached `samples` JS array stored in the JS `Header` object's private slot.
+pub(crate) struct HeaderRef {
+    pub(crate) ptr: *mut HeaderView,
+    pub(crate) mutable: bool,
+    pub(crate) global_ctx: JSGlobalContextRef,
+    pub(crate) cached_samples: Option<ProtectedObject>,
+}
+
+unsafe fn get_header_ref_mut<'a>(
+    ctx: JSContextRef,
+    obj: JSObjectRef,
+    exception: *mut JSValueRef,
+) -> Option<&'a mut HeaderRef> {
+    let Some(raw) = private_of_class::<HeaderRef>(ctx, obj, HEADER_CLASS.get()) else {
+        throw_error(
+            ctx,
+            exception,
+            "Header method called on an object that is not a Header",
+        );
+        return None;
+    };
+    if (*raw).ptr.is_null() {
+        throw_error(
+            ctx,
+            exception,
+            "header is only valid during prelude or expression evaluation",
+        );
+        return None;
+    }
+    Some(&mut *raw)
+}
+
+unsafe fn get_header<'a>(
+    ctx: JSContextRef,
+    obj: JSObjectRef,
+    exception: *mut JSValueRef,
+) -> Option<&'a HeaderView> {
+    get_header_ref_mut(ctx, obj, exception).map(|href| &*href.ptr)
+}
+
+unsafe fn get_header_mut<'a>(
+    ctx: JSContextRef,
+    obj: JSObjectRef,
+    exception: *mut JSValueRef,
+) -> Option<&'a mut HeaderView> {
+    let href = get_header_ref_mut(ctx, obj, exception)?;
+    if !href.mutable {
+        throw_error(
+            ctx,
+            exception,
+            "header is read-only during variant evaluation",
+        );
+        return None;
+    }
+    Some(&mut *href.ptr)
+}
 
 fn handle_hash_get<'a>(
     tbl: &'a HashMap<String, String>,
     key: &str,
     func: &str,
-) -> Result<&'a str, mlua::Error> {
+) -> Result<&'a str, String> {
     match tbl.get(key) {
         Some(x) => Ok(x),
-        None => Err(mlua::Error::ExternalError(Arc::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "must specify {} in the argument to add_{}. got {:?}",
-                key, func, tbl
-            ),
-        )))),
+        None => Err(format!(
+            "must specify {} in the argument to add_{}. got {:?}",
+            key, func, tbl
+        )),
     }
 }
 
@@ -25,7 +88,7 @@ macro_rules! find_record_match {
     ($record:expr, $key:expr, $record_type:ident) => {
         match $record {
             HeaderRecord::$record_type { key: _, values } => {
-                if values.get("ID") != Some(&$key.to_string()) {
+                if values.get("ID").map(|s| s.as_str()) != Some($key) {
                     return None;
                 }
                 Some(HashMap::from_iter(
@@ -43,8 +106,8 @@ fn find_record(
     records: &[HeaderRecord],
     key: &str,
     hdr_type: ::libc::c_uint,
-) -> Result<HashMap<String, String>, mlua::Error> {
-    let hrec = records
+) -> Option<HashMap<String, String>> {
+    records
         .iter()
         .filter_map(|x| {
             if hdr_type == rust_htslib::htslib::BCF_HL_INFO {
@@ -55,361 +118,545 @@ fn find_record(
                 None
             }
         })
-        .next();
-
-    if let Some(hrec) = hrec {
-        return Ok(hrec);
-    }
-    eprintln!("key {}, hdr_type:{:?} not found in header", key, hdr_type);
-    Err(mlua::Error::ExternalError(Arc::new(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        format!("key {}, hdr_type:{:?} not found in header", key, hdr_type),
-    ))))
+        .next()
 }
 
-pub(crate) fn register_header(lua: &Lua) -> mlua::Result<()> {
-    lua.register_userdata_type::<HeaderView>(|reg| {
-        reg.add_function(
-            "info_get",
-            |_lua: &Lua, (ud, find_key): (AnyUserData, String)| {
-                // get the HREC
-                ud.borrow_mut_scoped::<HeaderView, Result<HashMap<String, String>, mlua::Error>>(
-                    |this| {
-                        find_record(
-                            &this.header_records(),
-                            &find_key,
-                            rust_htslib::htslib::BCF_HL_INFO,
-                        )
-                    },
-                )
-            },
-        );
-        reg.add_function(
-            "format_get",
-            |_lua: &Lua, (ud, find_key): (AnyUserData, String)| {
-                // get the HREC
-                ud.borrow_mut_scoped::<HeaderView, Result<HashMap<String, String>, mlua::Error>>(
-                    |this| {
-                        find_record(
-                            &this.header_records(),
-                            &find_key,
-                            rust_htslib::htslib::BCF_HL_FMT,
-                        )
-                    },
-                )
-            },
-        );
-        reg.add_meta_function(MetaMethod::ToString, |_lua, this: AnyUserData| {
-            this.borrow_scoped::<HeaderView, Result<String, mlua::Error>>(|this| {
-                let mut kstr = rust_htslib::htslib::kstring_t {
-                    l: 0,
-                    m: 0,
-                    s: std::ptr::null_mut(),
-                };
-                if unsafe { rust_htslib::htslib::bcf_hdr_format(this.inner, 0, &mut kstr) } != 0 {
-                    return Err(mlua::Error::ExternalError(Arc::new(
-                        std::io::Error::last_os_error(),
-                    )));
-                }
-                let s = unsafe {
-                    String::from_utf8_unchecked(
-                        std::slice::from_raw_parts(kstr.s as *const u8, kstr.l as usize).to_vec(),
-                    )
-                };
+unsafe fn map_to_js_object(
+    ctx: JSContextRef,
+    map: &HashMap<String, String>,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let obj = make_empty_object(ctx);
+    for (k, v) in map {
+        let js_v = make_string(ctx, v);
+        if let Err(e) = set_property(ctx, obj, k, js_v) {
+            return throw_error(ctx, exception, &e.message);
+        }
+    }
+    obj as JSValueRef
+}
 
-                Ok(s)
-            })
-        });
-        reg.add_field_method_get("samples", |_lua, this: &HeaderView| {
-            let samples = this
-                .samples()
-                .iter()
-                .map(|&x| String::from_utf8_lossy(x).to_string())
-                .collect::<Vec<_>>();
-            Ok(samples)
-        });
-        reg.add_field_method_set(
-            "samples",
-            |_lua, this: &mut HeaderView, samples: Vec<String>| {
-                let sample_bytes = samples.iter().map(|x| x.as_bytes()).collect::<Vec<_>>();
-                match Header::from_template_subset(this, &sample_bytes) {
-                    Ok(h) => {
-                        let header_t = unsafe { rust_htslib::htslib::bcf_hdr_dup(h.inner) };
-                        *this = HeaderView::new(header_t);
-                        Ok(())
-                    }
-                    Err(e) => Err(mlua::Error::ExternalError(Arc::new(e))),
-                }
-            },
+fn format_header_to_string(hv: &HeaderView) -> Result<String, String> {
+    let mut kstr = rust_htslib::htslib::kstring_t {
+        l: 0,
+        m: 0,
+        s: ptr::null_mut(),
+    };
+    if unsafe { rust_htslib::htslib::bcf_hdr_format(hv.inner, 0, &mut kstr) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let s = unsafe {
+        if kstr.s.is_null() || kstr.l == 0 {
+            if !kstr.s.is_null() {
+                libc::free(kstr.s as *mut c_void);
+            }
+            return Ok(String::new());
+        }
+        let slice = std::slice::from_raw_parts(kstr.s as *const u8, kstr.l as usize);
+        let out = String::from_utf8_lossy(slice).into_owned();
+        libc::free(kstr.s as *mut c_void);
+        out
+    };
+    Ok(s)
+}
+
+unsafe extern "C" fn header_get_samples(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some(href) = get_header_ref_mut(ctx, object, exception) else {
+        return make_undefined(ctx);
+    };
+    if let Some(ref cached) = href.cached_samples {
+        return cached.as_raw() as JSValueRef;
+    }
+    let this = &*href.ptr;
+    match make_array_from_iter(
+        ctx,
+        this.samples()
+            .iter()
+            .map(|&s| make_string(ctx, &String::from_utf8_lossy(s))),
+    ) {
+        Ok(arr) => {
+            if !href.global_ctx.is_null() {
+                href.cached_samples = Some(ProtectedObject::new(href.global_ctx, arr));
+            }
+            arr as JSValueRef
+        }
+        Err(e) => throw_error(ctx, exception, &e.message),
+    }
+}
+
+unsafe extern "C" fn header_set_samples(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    value: JSValueRef,
+    exception: *mut JSValueRef,
+) -> bool {
+    let Some(href) = get_header_ref_mut(ctx, object, exception) else {
+        return false;
+    };
+    if !href.mutable {
+        throw_error(
+            ctx,
+            exception,
+            "header is read-only during variant evaluation",
         );
-        reg.add_function_mut(
-            "add_info",
-            |_lua, (ud, tbl): (AnyUserData, HashMap<String, String>)| {
-                ud.borrow_mut_scoped::<HeaderView, Result<(), mlua::Error>>(|this| {
-                    let c_str = std::ffi::CString::new(format!(
-                        r#"##INFO=<ID={},Number={},Type={},Description="{}">"#,
-                        handle_hash_get(&tbl, "ID", "info")?,
-                        handle_hash_get(&tbl, "Number", "info")?,
-                        handle_hash_get(&tbl, "Type", "info")?,
-                        handle_hash_get(&tbl, "Description", "info")?,
-                    ))
-                    .expect("CString::new failed");
-                    let ret =
-                        unsafe { rust_htslib::htslib::bcf_hdr_append(this.inner, c_str.as_ptr()) };
-                    if ret != 0 {
-                        log::error!("Error adding INFO field for {:?}: {}", tbl, ret);
-                        return Err(mlua::Error::ExternalError(Arc::new(
-                            std::io::Error::last_os_error(),
-                        )));
-                    }
-                    let ret = unsafe { rust_htslib::htslib::bcf_hdr_sync(this.inner) };
-                    if ret != 0 {
-                        log::warn!(
-                            "Error syncing header after adding INFO field for {:?}: {}",
-                            tbl,
-                            ret
-                        );
-                    }
-                    Ok(())
-                })
-            },
+        return false;
+    }
+    let this = &mut *href.ptr;
+    let samples = match value_to_string_vec(ctx, value) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_error(ctx, exception, &e.message);
+            return false;
+        }
+    };
+    let sample_bytes: Vec<&[u8]> = samples.iter().map(|s| s.as_bytes()).collect();
+    match Header::from_template_subset(this, &sample_bytes) {
+        Ok(h) => {
+            let header_t = rust_htslib::htslib::bcf_hdr_dup(h.inner);
+            *this = HeaderView::new(header_t);
+            href.cached_samples = None;
+            true
+        }
+        Err(e) => {
+            throw_error(ctx, exception, &e.to_string());
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn header_info_get(
+    ctx: JSContextRef,
+    _function: JSObjectRef,
+    this_object: JSObjectRef,
+    argument_count: usize,
+    arguments: *const JSValueRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some(this) = get_header(ctx, this_object, exception) else {
+        return make_undefined(ctx);
+    };
+    if argument_count < 1 {
+        return throw_error(ctx, exception, "header.info_get requires a field name");
+    }
+    let key = match value_to_string(ctx, *arguments) {
+        Ok(k) => k,
+        Err(e) => return throw_error(ctx, exception, &e.message),
+    };
+    match find_record(
+        &this.header_records(),
+        &key,
+        rust_htslib::htslib::BCF_HL_INFO,
+    ) {
+        Some(map) => map_to_js_object(ctx, &map, exception),
+        None => make_null(ctx),
+    }
+}
+
+unsafe extern "C" fn header_format_get(
+    ctx: JSContextRef,
+    _function: JSObjectRef,
+    this_object: JSObjectRef,
+    argument_count: usize,
+    arguments: *const JSValueRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some(this) = get_header(ctx, this_object, exception) else {
+        return make_undefined(ctx);
+    };
+    if argument_count < 1 {
+        return throw_error(ctx, exception, "header.format_get requires a field name");
+    }
+    let key = match value_to_string(ctx, *arguments) {
+        Ok(k) => k,
+        Err(e) => return throw_error(ctx, exception, &e.message),
+    };
+    match find_record(
+        &this.header_records(),
+        &key,
+        rust_htslib::htslib::BCF_HL_FMT,
+    ) {
+        Some(map) => map_to_js_object(ctx, &map, exception),
+        None => make_null(ctx),
+    }
+}
+
+unsafe extern "C" fn header_add_info(
+    ctx: JSContextRef,
+    _function: JSObjectRef,
+    this_object: JSObjectRef,
+    argument_count: usize,
+    arguments: *const JSValueRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some(this) = get_header_mut(ctx, this_object, exception) else {
+        return make_undefined(ctx);
+    };
+    if argument_count < 1 {
+        return throw_error(
+            ctx,
+            exception,
+            "header.add_info requires an object argument",
         );
-        reg.add_function_mut(
-            "add_filter",
-            |_lua, (ud, tbl): (AnyUserData, HashMap<String, String>)| {
-                ud.borrow_mut_scoped::<HeaderView, Result<(), mlua::Error>>(|this| {
-                    let c_str = std::ffi::CString::new(format!(
-                        r#"##FILTER=<ID={},Description="{}">"#,
-                        handle_hash_get(&tbl, "ID", "filter")?,
-                        handle_hash_get(&tbl, "Description", "filter")?,
-                    ))
-                    .expect("CString::new failed");
-                    let ret =
-                        unsafe { rust_htslib::htslib::bcf_hdr_append(this.inner, c_str.as_ptr()) };
-                    if ret != 0 {
-                        log::error!("Error adding FILTER field for {:?}: {}", tbl, ret);
-                        return Err(mlua::Error::ExternalError(Arc::new(
-                            std::io::Error::last_os_error(),
-                        )));
-                    }
-                    let ret = unsafe { rust_htslib::htslib::bcf_hdr_sync(this.inner) };
-                    if ret != 0 {
-                        log::warn!(
-                            "Error syncing header after adding FILTER field for {:?}: {}",
-                            tbl,
-                            ret
-                        );
-                    }
-                    Ok(())
-                })
-            },
+    }
+    let tbl = match value_to_string_map(ctx, *arguments) {
+        Ok(m) => m,
+        Err(e) => return throw_error(ctx, exception, &e.message),
+    };
+    let line = match (
+        handle_hash_get(&tbl, "ID", "info"),
+        handle_hash_get(&tbl, "Number", "info"),
+        handle_hash_get(&tbl, "Type", "info"),
+        handle_hash_get(&tbl, "Description", "info"),
+    ) {
+        (Ok(id), Ok(num), Ok(typ), Ok(desc)) => {
+            format!(
+                r#"##INFO=<ID={},Number={},Type={},Description="{}">"#,
+                id, num, typ, desc
+            )
+        }
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+            return throw_error(ctx, exception, &e);
+        }
+    };
+    let c_str = std::ffi::CString::new(line).expect("CString::new failed");
+    let ret = rust_htslib::htslib::bcf_hdr_append(this.inner, c_str.as_ptr());
+    if ret != 0 {
+        return throw_error(
+            ctx,
+            exception,
+            &format!("Error adding INFO field for {:?}: {}", tbl, ret),
         );
-        reg.add_function_mut(
-            "add_format",
-            |_lua, (ud, tbl): (AnyUserData, HashMap<String, String>)| {
-                ud.borrow_mut_scoped::<HeaderView, Result<(), mlua::Error>>(|this| {
-                    let c_str = std::ffi::CString::new(format!(
-                        r#"##FORMAT=<ID={},Number={},Type={},Description="{}">"#,
-                        handle_hash_get(&tbl, "ID", "format")?,
-                        handle_hash_get(&tbl, "Number", "format")?,
-                        handle_hash_get(&tbl, "Type", "format")?,
-                        handle_hash_get(&tbl, "Description", "format")?,
-                    ))
-                    .expect("CString::new failed");
-                    let ret =
-                        unsafe { rust_htslib::htslib::bcf_hdr_append(this.inner, c_str.as_ptr()) };
-                    if ret != 0 {
-                        log::error!("Error adding FORMAT field for {:?}: {}", tbl, ret);
-                        return Err(mlua::Error::ExternalError(Arc::new(
-                            std::io::Error::last_os_error(),
-                        )));
-                    }
-                    _ = unsafe { rust_htslib::htslib::bcf_hdr_sync(this.inner) };
-                    Ok(())
-                })
-            },
+    }
+    let ret = rust_htslib::htslib::bcf_hdr_sync(this.inner);
+    if ret != 0 {
+        log::warn!(
+            "Error syncing header after adding INFO field for {:?}: {}",
+            tbl,
+            ret
         );
-    })
+    }
+    make_undefined(ctx)
+}
+
+unsafe extern "C" fn header_add_filter(
+    ctx: JSContextRef,
+    _function: JSObjectRef,
+    this_object: JSObjectRef,
+    argument_count: usize,
+    arguments: *const JSValueRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some(this) = get_header_mut(ctx, this_object, exception) else {
+        return make_undefined(ctx);
+    };
+    if argument_count < 1 {
+        return throw_error(
+            ctx,
+            exception,
+            "header.add_filter requires an object argument",
+        );
+    }
+    let tbl = match value_to_string_map(ctx, *arguments) {
+        Ok(m) => m,
+        Err(e) => return throw_error(ctx, exception, &e.message),
+    };
+    let line = match (
+        handle_hash_get(&tbl, "ID", "filter"),
+        handle_hash_get(&tbl, "Description", "filter"),
+    ) {
+        (Ok(id), Ok(desc)) => format!(r#"##FILTER=<ID={},Description="{}">"#, id, desc),
+        (Err(e), _) | (_, Err(e)) => return throw_error(ctx, exception, &e),
+    };
+    let c_str = std::ffi::CString::new(line).expect("CString::new failed");
+    let ret = rust_htslib::htslib::bcf_hdr_append(this.inner, c_str.as_ptr());
+    if ret != 0 {
+        return throw_error(
+            ctx,
+            exception,
+            &format!("Error adding FILTER field for {:?}: {}", tbl, ret),
+        );
+    }
+    let ret = rust_htslib::htslib::bcf_hdr_sync(this.inner);
+    if ret != 0 {
+        log::warn!(
+            "Error syncing header after adding FILTER field for {:?}: {}",
+            tbl,
+            ret
+        );
+    }
+    make_undefined(ctx)
+}
+
+unsafe extern "C" fn header_add_format(
+    ctx: JSContextRef,
+    _function: JSObjectRef,
+    this_object: JSObjectRef,
+    argument_count: usize,
+    arguments: *const JSValueRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some(this) = get_header_mut(ctx, this_object, exception) else {
+        return make_undefined(ctx);
+    };
+    if argument_count < 1 {
+        return throw_error(
+            ctx,
+            exception,
+            "header.add_format requires an object argument",
+        );
+    }
+    let tbl = match value_to_string_map(ctx, *arguments) {
+        Ok(m) => m,
+        Err(e) => return throw_error(ctx, exception, &e.message),
+    };
+    let line = match (
+        handle_hash_get(&tbl, "ID", "format"),
+        handle_hash_get(&tbl, "Number", "format"),
+        handle_hash_get(&tbl, "Type", "format"),
+        handle_hash_get(&tbl, "Description", "format"),
+    ) {
+        (Ok(id), Ok(num), Ok(typ), Ok(desc)) => {
+            format!(
+                r#"##FORMAT=<ID={},Number={},Type={},Description="{}">"#,
+                id, num, typ, desc
+            )
+        }
+        (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+            return throw_error(ctx, exception, &e);
+        }
+    };
+    let c_str = std::ffi::CString::new(line).expect("CString::new failed");
+    let ret = rust_htslib::htslib::bcf_hdr_append(this.inner, c_str.as_ptr());
+    if ret != 0 {
+        return throw_error(
+            ctx,
+            exception,
+            &format!("Error adding FORMAT field for {:?}: {}", tbl, ret),
+        );
+    }
+    let _ = rust_htslib::htslib::bcf_hdr_sync(this.inner);
+    make_undefined(ctx)
+}
+
+unsafe extern "C" fn header_to_string(
+    ctx: JSContextRef,
+    _function: JSObjectRef,
+    this_object: JSObjectRef,
+    _argument_count: usize,
+    _arguments: *const JSValueRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some(this) = get_header(ctx, this_object, exception) else {
+        return make_undefined(ctx);
+    };
+    match format_header_to_string(this) {
+        Ok(s) => make_string(ctx, &s),
+        Err(e) => throw_error(ctx, exception, &e),
+    }
+}
+
+unsafe extern "C" fn header_convert_to_type(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    js_type: JSType,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    if js_type == JSType::String {
+        let Some(this) = get_header(ctx, object, exception) else {
+            return make_undefined(ctx);
+        };
+        return match format_header_to_string(this) {
+            Ok(s) => make_string(ctx, &s),
+            Err(e) => throw_error(ctx, exception, &e),
+        };
+    }
+    ptr::null()
+}
+
+static HEADER_STATIC_VALUES: &[JSStaticValue] = &[
+    JSStaticValue {
+        name: c"samples".as_ptr(),
+        get_property: Some(header_get_samples),
+        set_property: Some(header_set_samples),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticValue::EMPTY,
+];
+
+static HEADER_STATIC_FUNCTIONS: &[JSStaticFunction] = &[
+    JSStaticFunction {
+        name: c"info_get".as_ptr(),
+        call_as_function: Some(header_info_get),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticFunction {
+        name: c"format_get".as_ptr(),
+        call_as_function: Some(header_format_get),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticFunction {
+        name: c"add_info".as_ptr(),
+        call_as_function: Some(header_add_info),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticFunction {
+        name: c"add_filter".as_ptr(),
+        call_as_function: Some(header_add_filter),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticFunction {
+        name: c"add_format".as_ptr(),
+        call_as_function: Some(header_add_format),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticFunction {
+        name: c"toString".as_ptr(),
+        call_as_function: Some(header_to_string),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticFunction::EMPTY,
+];
+
+static HEADER_CLASS: LazyClass = LazyClass::new(|| JSClassDefinition {
+    class_name: c"Header".as_ptr(),
+    static_values: HEADER_STATIC_VALUES.as_ptr(),
+    static_functions: HEADER_STATIC_FUNCTIONS.as_ptr(),
+    convert_to_type: Some(header_convert_to_type),
+    ..Default::default()
+});
+
+pub(crate) fn create_header_class() -> JsClass {
+    unsafe { JsClass::retained(HEADER_CLASS.get()) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mlua::Lua;
+    use jsc::{sys, value_to_string, JsContext};
 
-    fn setup() -> (Lua, Header, HeaderView) {
-        let lua = Lua::new();
-        register_header(&lua).unwrap();
+    fn setup() -> (JsContext, JsClass, HeaderView) {
+        let ctx = JsContext::new();
+        let class = create_header_class();
 
         let mut header = Header::new();
         header.push_record(r#"##contig=<ID=chr1,length=10000>"#.as_bytes());
-
         header.push_sample("Sample1".as_bytes());
         header.push_sample("Sample2".as_bytes());
         unsafe { rust_htslib::htslib::bcf_hdr_sync(header.inner) };
         let header_t = unsafe { rust_htslib::htslib::bcf_hdr_dup(header.inner) };
         let header_view = HeaderView::new(header_t);
 
-        (lua, header, header_view)
+        (ctx, class, header_view)
+    }
+
+    fn eval_with_header(
+        ctx: &JsContext,
+        class: &JsClass,
+        hv: &mut HeaderView,
+        code: &str,
+    ) -> String {
+        let mut href = HeaderRef {
+            ptr: hv as *mut HeaderView,
+            mutable: true,
+            global_ctx: ctx.as_global_raw(),
+            cached_samples: None,
+        };
+        let obj = unsafe { ctx.make_object(class, &mut href as *mut HeaderRef as *mut c_void) };
+        unsafe { ctx.set_global("header", obj as JSValueRef).unwrap() };
+        let f = ctx.compile_expression(code, None).unwrap();
+        let res = f.call0().unwrap();
+        let s = unsafe { value_to_string(ctx.as_raw(), res) }.unwrap();
+        unsafe { sys::JSObjectSetPrivate(obj, ptr::null_mut()) };
+        s
     }
 
     #[test]
-    fn test_lua_header_samples() {
-        let (lua, _header, mut header_view) = setup();
-        let globals = lua.globals();
-
-        let exp = lua
-            .load(
-                r#"
-            -- TODO: this is broken
-            header.samples = {"Sample1"};
-            return table.concat(header.samples, ",")
+    fn test_js_header_samples() {
+        let (ctx, class, mut hv) = setup();
+        let res = eval_with_header(
+            &ctx,
+            &class,
+            &mut hv,
+            r#"
+            header.samples = ["Sample1"];
+            return header.samples.join(",");
             "#,
-            )
-            .set_name("test_lua_header_samples")
-            .into_function()
-            .expect("error in test_lua_header_samples");
-
-        lua.scope(|scope| {
-            globals.set(
-                "header",
-                scope.create_any_userdata_ref_mut(&mut header_view)?,
-            )?;
-            let result: String = exp.call(())?;
-            assert_eq!(result, "Sample1");
-
-            Ok(())
-        })
-        .expect("error in test_lua_header_samples")
+        );
+        assert_eq!(res, "Sample1");
     }
 
     #[test]
     fn test_add_info() {
-        let (lua, _header, mut header_view) = setup();
-        let globals = lua.globals();
-
-        let exp = lua
-            .load(
-                r#"
-            header:add_info({ID="TEST", Number="1", Type="Integer", Description="Test field"});
-            return tostring(header)
+        let (ctx, class, mut hv) = setup();
+        let res = eval_with_header(
+            &ctx,
+            &class,
+            &mut hv,
+            r#"
+            header.add_info({ID: "TEST", Number: "1", Type: "Integer", Description: "Test field"});
+            return String(header);
             "#,
-            )
-            .set_name("test_add_info")
-            .into_function()
-            .expect("error in test_add_info");
-        lua.scope(|scope| {
-            globals.set(
-                "header",
-                scope.create_any_userdata_ref_mut(&mut header_view)?,
-            )?;
-            let result: String = exp.call(())?;
-            let expected = "##fileformat=VCFv4.2\n##FILTER=<ID=PASS,Description=\"All filters passed\">\n##contig=<ID=chr1,length=10000>\n##INFO=<ID=TEST,Number=1,Type=Integer,Description=\"Test field\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSample1\tSample2\n";
-            assert_eq!(
-                result,
-                expected,
-            );
-
-            Ok(())
-        })
-        .expect("error in test_add_info")
+        );
+        let expected = "##fileformat=VCFv4.2\n##FILTER=<ID=PASS,Description=\"All filters passed\">\n##contig=<ID=chr1,length=10000>\n##INFO=<ID=TEST,Number=1,Type=Integer,Description=\"Test field\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSample1\tSample2\n";
+        assert_eq!(res, expected);
     }
 
     #[test]
     fn test_add_filter() {
-        let (lua, _header, mut header_view) = setup();
-        let globals = lua.globals();
-
-        let exp = lua
-            .load(
-                r#"
-            header:add_filter({ID="LowQual", Description="Qual less than 50"});
-            return tostring(header)
+        let (ctx, class, mut hv) = setup();
+        let res = eval_with_header(
+            &ctx,
+            &class,
+            &mut hv,
+            r#"
+            header.add_filter({ID: "LowQual", Description: "Qual less than 50"});
+            return header.toString();
             "#,
-            )
-            .set_name("test_add_filter")
-            .into_function()
-            .expect("error in test_add_filter");
-
-        lua.scope(|scope| {
-            globals.set(
-                "header",
-                scope.create_any_userdata_ref_mut(&mut header_view)?,
-            )?;
-            let result: String = exp.call(())?;
-            assert!(result.contains("##FILTER=<ID=LowQual"));
-
-            Ok(())
-        })
-        .expect("error in test_add_filter")
+        );
+        assert!(res.contains("##FILTER=<ID=LowQual"));
     }
 
     #[test]
     fn test_add_format() {
-        let (lua, _header, mut header_view) = setup();
-        let globals = lua.globals();
-
-        let exp = lua
-            .load(
-                r#"
-            header:add_format({ID="TEST", Number="1", Type="Integer", Description="Test field"});
-            return tostring(header)
+        let (ctx, class, mut hv) = setup();
+        let res = eval_with_header(
+            &ctx,
+            &class,
+            &mut hv,
+            r#"
+            header.add_format({ID: "TEST", Number: "1", Type: "Integer", Description: "Test field"});
+            return String(header);
             "#,
-            )
-            .set_name("test_add_format")
-            .into_function()
-            .expect("error in test_add_format");
-
-        lua.scope(|scope| {
-            globals.set(
-                "header",
-                scope.create_any_userdata_ref_mut(&mut header_view)?,
-            )?;
-            let result: String = exp.call(())?;
-            let expected = "##fileformat=VCFv4.2\n##FILTER=<ID=PASS,Description=\"All filters passed\">\n##contig=<ID=chr1,length=10000>\n##FORMAT=<ID=TEST,Number=1,Type=Integer,Description=\"Test field\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSample1\tSample2\n";
-            assert_eq!(
-                result,
-                expected,
-            );
-
-            Ok(())
-        })
-        .expect("error in test_add_format")
+        );
+        let expected = "##fileformat=VCFv4.2\n##FILTER=<ID=PASS,Description=\"All filters passed\">\n##contig=<ID=chr1,length=10000>\n##FORMAT=<ID=TEST,Number=1,Type=Integer,Description=\"Test field\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSample1\tSample2\n";
+        assert_eq!(res, expected);
     }
 
     #[test]
     fn test_info_get() {
-        let (lua, _header, mut header_view) = setup();
-        let globals = lua.globals();
-
-        // First add an INFO field
-        let exp = lua
-            .load(
-                r#"
-            header:add_info({ID="TEST", Number="1", Type="Integer", Description="Test field"});
-            local info = header:info_get("TEST")
-            assert(info.ID == "TEST")
-            assert(info.Number == "1")
-            assert(info.Type == "Integer")
-            print(info.Description)
-            assert(info.Description == "\"Test field\"", info.Description)
-            
-            -- test non-existent field
-            local info = header:info_get("NONEXISTENT")
-            assert(info == nil)
+        let (ctx, class, mut hv) = setup();
+        let res = eval_with_header(
+            &ctx,
+            &class,
+            &mut hv,
+            r#"
+            header.add_info({ID: "TEST", Number: "1", Type: "Integer", Description: "Test field"});
+            const info = header.info_get("TEST");
+            if (info.ID !== "TEST") throw new Error("bad ID");
+            if (info.Number !== "1") throw new Error("bad Number");
+            if (info.Type !== "Integer") throw new Error("bad Type");
+            if (info.Description !== '"Test field"') throw new Error("bad Description: " + info.Description);
+            const missing = header.info_get("NONEXISTENT");
+            if (missing !== null) throw new Error("expected null");
+            return "ok";
             "#,
-            )
-            .set_name("test_info_get")
-            .into_function()
-            .expect("error in test_info_get");
-
-        lua.scope(|scope| {
-            globals.set(
-                "header",
-                scope.create_any_userdata_ref_mut(&mut header_view)?,
-            )?;
-            exp.call(())
-        })
-        .expect("error in test_info_get")
+        );
+        assert_eq!(res, "ok");
     }
 }

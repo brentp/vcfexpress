@@ -1,781 +1,1531 @@
-use log::{error, info, warn};
-use mlua::prelude::LuaValue;
-use mlua::{AnyUserData, Lua, MetaMethod, UserDataFields, UserDataMethods, Value};
-use parking_lot::Mutex;
+//! JavaScript bindings for `rust_htslib::bcf::Record`.
+
+use core::ffi::{c_char, c_void};
+use jsc::{
+    js_string_to_rust, kJSPropertyAttributeNone, kJSPropertyAttributeReadOnly, make_array,
+    make_array_from_iter, make_bool, make_empty_object, make_null, make_number, make_string,
+    make_string_from_ref, make_undefined, private_of_class, set_property_raw, sys, throw_error,
+    value_to_bool, value_to_number, value_to_string, value_to_string_vec, with_value_utf8,
+    ArrayBuilder, JSClassDefinition, JSContextRef, JSObjectRef, JSStaticFunction, JSStaticValue,
+    JSStringRef, JSType, JSValueRef, JsClass, JsString, LazyClass,
+};
+use log::{debug, error, log_enabled, warn, Level};
+use rust_htslib::bcf;
 use rust_htslib::bcf::header::{TagLength, TagType};
-use rust_htslib::bcf::record::{Buffer, BufferBacked};
-use rust_htslib::bcf::{self};
+use rust_htslib::bcf::record::{Buffer, BufferBacked, GenotypeAllele};
 use rust_htslib::errors::{Error, Result};
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::rc::Rc;
-use std::sync::Arc;
+use std::ptr;
 
-/// Variant also keeps a cache of info tags to avoid repeated lookups.
-pub struct HeaderMap(Rc<RefCell<FxHashMap<String, (TagType, TagLength)>>>);
+/// Reusable raw buffer for 4-byte `htslib::bcf_get_info_values` (`BCF_HT_INT` / `BCF_HT_REAL`).
+const _: () = assert!(std::mem::size_of::<i32>() == std::mem::size_of::<f32>());
 
-impl Clone for HeaderMap {
-    fn clone(&self) -> Self {
-        HeaderMap(Rc::clone(&self.0))
+struct InfoRawBuffer {
+    dst: *mut c_void,
+    ndst: i32,
+}
+
+impl InfoRawBuffer {
+    fn new() -> Self {
+        Self {
+            dst: ptr::null_mut(),
+            ndst: 0,
+        }
     }
+}
+
+impl Drop for InfoRawBuffer {
+    fn drop(&mut self) {
+        if !self.dst.is_null() {
+            unsafe { libc::free(self.dst) };
+        }
+    }
+}
+
+struct CachedFormatField {
+    tag: String,
+    typ: TagType,
+    num: TagLength,
+    is_gt: bool,
+    js_key: JsString,
+}
+
+/// Per-engine cache of header metadata, pre-interned `JsString`s, and reusable htslib buffers.
+pub struct HeaderMap {
+    info_types: RefCell<FxHashMap<String, (TagType, TagLength)>>,
+    format_types: RefCell<FxHashMap<String, (TagType, TagLength)>>,
+    format_fields: RefCell<Option<Vec<CachedFormatField>>>,
+    sample_names: RefCell<Option<Vec<JsString>>>,
+    chrom_cache: RefCell<FxHashMap<u32, JsString>>,
+    filter_cache: RefCell<FxHashMap<u32, JsString>>,
+    info_buf: RefCell<InfoRawBuffer>,
+    // Pre-interned frequent keys and single-base alleles
+    key_gt: JsString,
+    key_phase: JsString,
+    key_alts: JsString,
+    base_a: JsString,
+    base_c: JsString,
+    base_g: JsString,
+    base_t: JsString,
+    base_n: JsString,
+    base_dot: JsString,
 }
 
 impl HeaderMap {
     pub fn new() -> Self {
-        HeaderMap(Rc::new(RefCell::new(FxHashMap::default())))
+        Self {
+            info_types: RefCell::new(FxHashMap::default()),
+            format_types: RefCell::new(FxHashMap::default()),
+            format_fields: RefCell::new(None),
+            sample_names: RefCell::new(None),
+            chrom_cache: RefCell::new(FxHashMap::default()),
+            filter_cache: RefCell::new(FxHashMap::default()),
+            info_buf: RefCell::new(InfoRawBuffer::new()),
+            key_gt: JsString::new("GT"),
+            key_phase: JsString::new("phase"),
+            key_alts: JsString::new("alts"),
+            base_a: JsString::new("A"),
+            base_c: JsString::new("C"),
+            base_g: JsString::new("G"),
+            base_t: JsString::new("T"),
+            base_n: JsString::new("N"),
+            base_dot: JsString::new("."),
+        }
+    }
+
+    pub fn info_type(&self, record: &bcf::Record, key: &str) -> Result<(TagType, TagLength)> {
+        if let Some(&t) = self.info_types.borrow().get(key) {
+            return Ok(t);
+        }
+        let t = record.header().info_type(key.as_bytes())?;
+        self.info_types.borrow_mut().insert(key.to_string(), t);
+        Ok(t)
+    }
+
+    pub fn format_type(&self, record: &bcf::Record, key: &str) -> Result<(TagType, TagLength)> {
+        if let Some(&t) = self.format_types.borrow().get(key) {
+            return Ok(t);
+        }
+        let t = record.header().format_type(key.as_bytes())?;
+        self.format_types.borrow_mut().insert(key.to_string(), t);
+        Ok(t)
+    }
+
+    #[inline]
+    unsafe fn make_allele_string(&self, ctx: JSContextRef, allele: &[u8]) -> JSValueRef {
+        if allele.len() == 1 {
+            let sref = match allele[0] {
+                b'A' => Some(self.base_a.as_raw()),
+                b'C' => Some(self.base_c.as_raw()),
+                b'G' => Some(self.base_g.as_raw()),
+                b'T' => Some(self.base_t.as_raw()),
+                b'N' => Some(self.base_n.as_raw()),
+                b'.' => Some(self.base_dot.as_raw()),
+                _ => None,
+            };
+            if let Some(r) = sref {
+                return make_string_from_ref(ctx, r);
+            }
+        }
+        make_string(ctx, &String::from_utf8_lossy(allele))
+    }
+
+    #[inline]
+    unsafe fn make_chrom_string(
+        &self,
+        ctx: JSContextRef,
+        record: &bcf::Record,
+        rid: u32,
+    ) -> Result<JSValueRef> {
+        if let Some(cached) = self.chrom_cache.borrow().get(&rid) {
+            return Ok(make_string_from_ref(ctx, cached.as_raw()));
+        }
+        let name = record.header().rid2name(rid)?;
+        let js = JsString::new(&String::from_utf8_lossy(name));
+        let val = make_string_from_ref(ctx, js.as_raw());
+        self.chrom_cache.borrow_mut().insert(rid, js);
+        Ok(val)
+    }
+
+    #[inline]
+    unsafe fn make_filter_string(
+        &self,
+        ctx: JSContextRef,
+        record: &bcf::Record,
+        id: bcf::header::Id,
+    ) -> JSValueRef {
+        let raw_id = *id;
+        if let Some(cached) = self.filter_cache.borrow().get(&raw_id) {
+            return make_string_from_ref(ctx, cached.as_raw());
+        }
+        let name = record.header().id_to_name(id);
+        let js = JsString::new(&String::from_utf8_lossy(&name));
+        let val = make_string_from_ref(ctx, js.as_raw());
+        self.filter_cache.borrow_mut().insert(raw_id, js);
+        val
+    }
+
+    fn ensure_format_fields(&self, record: &bcf::Record) {
+        if self.format_fields.borrow().is_some() {
+            return;
+        }
+        let mut fields = Vec::new();
+        for r in record.header().header_records().iter() {
+            if let bcf::header::HeaderRecord::Format { key: _, values } = r {
+                if let Some(tag) = values.get("ID") {
+                    if let Ok((typ, num)) = record.header().format_type(tag.as_bytes()) {
+                        let is_gt = tag == "GT";
+                        let js_key = JsString::new(tag);
+                        fields.push(CachedFormatField {
+                            tag: tag.clone(),
+                            typ,
+                            num,
+                            is_gt,
+                            js_key,
+                        });
+                    }
+                }
+            }
+        }
+        *self.format_fields.borrow_mut() = Some(fields);
+    }
+
+    fn ensure_sample_names(&self, record: &bcf::Record) {
+        if self.sample_names.borrow().is_some() {
+            return;
+        }
+        let names: Vec<JsString> = record
+            .header()
+            .samples()
+            .iter()
+            .map(|s| JsString::new(&String::from_utf8_lossy(s)))
+            .collect();
+        *self.sample_names.borrow_mut() = Some(names);
     }
 }
 
 impl Default for HeaderMap {
     fn default() -> Self {
-        HeaderMap::new()
+        Self::new()
     }
 }
 
-pub struct Variant {
-    record: bcf::Record,
-    header_map: HeaderMap,
+/// Borrowed pointers stored in the JS `Variant` object's private slot during a single evaluation.
+pub(crate) struct VariantRef {
+    pub(crate) record: *mut bcf::Record,
+    pub(crate) header_map: *const HeaderMap,
 }
 
-impl Variant {
-    pub fn new(record: bcf::Record, header_map: HeaderMap) -> Self {
-        Variant { record, header_map }
+#[inline]
+unsafe fn get_variant<'a>(
+    ctx: JSContextRef,
+    obj: JSObjectRef,
+    exception: *mut JSValueRef,
+) -> Option<(&'a bcf::Record, &'a HeaderMap)> {
+    let Some(raw) = private_of_class::<VariantRef>(ctx, obj, VARIANT_CLASS.get()) else {
+        throw_error(
+            ctx,
+            exception,
+            "Variant method called on an object that is not a Variant",
+        );
+        return None;
+    };
+    let vref = &*raw;
+    if vref.record.is_null() || vref.header_map.is_null() {
+        throw_error(
+            ctx,
+            exception,
+            "variant is only valid during expression evaluation",
+        );
+        return None;
     }
-    pub fn record(&self) -> &bcf::Record {
-        &self.record
-    }
-    pub fn header(&self) -> &bcf::header::HeaderView {
-        self.record.header()
-    }
-    pub fn take(self) -> bcf::Record {
-        self.record
-    }
+    Some((&*vref.record, &*vref.header_map))
+}
 
-    pub fn info_type(&self, key: &str) -> Result<(TagType, TagLength)> {
-        let t = match self.header_map.0.borrow().get(key) {
-            Some((typ, num)) => return Ok((*typ, *num)),
-            None => {
-                let typ = self.record.header().info_type(key.as_bytes());
-                match typ {
-                    Err(e) => {
-                        error!("info tag '{}' not found in VCF", key);
-                        return Err(e);
-                    }
-                    Ok(t) => t,
-                }
+#[inline]
+unsafe fn get_variant_mut<'a>(
+    ctx: JSContextRef,
+    obj: JSObjectRef,
+    exception: *mut JSValueRef,
+) -> Option<&'a mut bcf::Record> {
+    let Some(raw) = private_of_class::<VariantRef>(ctx, obj, VARIANT_CLASS.get()) else {
+        throw_error(
+            ctx,
+            exception,
+            "Variant method called on an object that is not a Variant",
+        );
+        return None;
+    };
+    let vref = &mut *raw;
+    if vref.record.is_null() {
+        throw_error(
+            ctx,
+            exception,
+            "variant is only valid during expression evaluation",
+        );
+        return None;
+    }
+    Some(&mut *vref.record)
+}
+
+fn format_record_to_string(record: &bcf::Record) -> String {
+    let mut kstr = rust_htslib::htslib::kstring_t {
+        l: 0,
+        m: 0,
+        s: ptr::null_mut(),
+    };
+    let h = record.header();
+    unsafe { rust_htslib::htslib::vcf_format(h.inner, record.inner(), &mut kstr) };
+    unsafe {
+        if kstr.s.is_null() || kstr.l == 0 {
+            if !kstr.s.is_null() {
+                libc::free(kstr.s as *mut c_void);
             }
+            return String::new();
+        }
+        let slice = std::slice::from_raw_parts(kstr.s as *const u8, kstr.l as usize);
+        let s = String::from_utf8_lossy(slice).into_owned();
+        libc::free(kstr.s as *mut c_void);
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property getters & setters
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn variant_get_chrom(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
+        return make_undefined(ctx);
+    };
+    match record.rid() {
+        Some(rid) => match header_map.make_chrom_string(ctx, record, rid) {
+            Ok(v) => v,
+            Err(e) => throw_error(ctx, exception, &e.to_string()),
+        },
+        None => make_string(ctx, ""),
+    }
+}
+
+unsafe extern "C" fn variant_get_qual(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, _)) = get_variant(ctx, object, exception) else {
+        return make_undefined(ctx);
+    };
+    make_number(ctx, record.qual() as f64)
+}
+
+unsafe extern "C" fn variant_set_qual(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    value: JSValueRef,
+    exception: *mut JSValueRef,
+) -> bool {
+    let Some(record) = get_variant_mut(ctx, object, exception) else {
+        return false;
+    };
+    match value_to_number(ctx, value) {
+        Ok(n) => {
+            record.set_qual(n as f32);
+            true
+        }
+        Err(e) => {
+            throw_error(ctx, exception, &e.message);
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn variant_get_pos(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, _)) = get_variant(ctx, object, exception) else {
+        return make_undefined(ctx);
+    };
+    make_number(ctx, record.pos() as f64)
+}
+
+unsafe extern "C" fn variant_set_pos(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    value: JSValueRef,
+    exception: *mut JSValueRef,
+) -> bool {
+    let Some(record) = get_variant_mut(ctx, object, exception) else {
+        return false;
+    };
+    match value_to_number(ctx, value) {
+        Ok(n) => {
+            record.set_pos(n as i64);
+            true
+        }
+        Err(e) => {
+            throw_error(ctx, exception, &e.message);
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn variant_get_stop(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, _)) = get_variant(ctx, object, exception) else {
+        return make_undefined(ctx);
+    };
+    make_number(ctx, record.end() as f64)
+}
+
+unsafe extern "C" fn variant_get_id(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
+        return make_undefined(ctx);
+    };
+    let id = record.id();
+    if id.as_slice() == b"." {
+        return make_string_from_ref(ctx, header_map.base_dot.as_raw());
+    }
+    make_string(ctx, &String::from_utf8_lossy(&id))
+}
+
+unsafe extern "C" fn variant_set_id(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    value: JSValueRef,
+    exception: *mut JSValueRef,
+) -> bool {
+    let Some(record) = get_variant_mut(ctx, object, exception) else {
+        return false;
+    };
+    match value_to_string(ctx, value) {
+        Ok(s) => match record.set_id(s.as_bytes()) {
+            Ok(_) => true,
+            Err(e) => {
+                throw_error(ctx, exception, &e.to_string());
+                false
+            }
+        },
+        Err(e) => {
+            throw_error(ctx, exception, &e.message);
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn variant_get_ref(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
+        return make_undefined(ctx);
+    };
+    let alleles = record.alleles();
+    if alleles.is_empty() {
+        return make_string(ctx, "");
+    }
+    header_map.make_allele_string(ctx, alleles[0])
+}
+
+unsafe extern "C" fn variant_set_ref(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    value: JSValueRef,
+    exception: *mut JSValueRef,
+) -> bool {
+    let Some(record) = get_variant_mut(ctx, object, exception) else {
+        return false;
+    };
+    let val = match value_to_string(ctx, value) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_error(ctx, exception, &e.message);
+            return false;
+        }
+    };
+    let alt_alleles: Vec<Vec<u8>> = record
+        .alleles()
+        .iter()
+        .skip(1)
+        .map(|&a| a.to_owned())
+        .collect();
+    let mut alleles: Vec<&[u8]> = Vec::with_capacity(1 + alt_alleles.len());
+    alleles.push(val.as_bytes());
+    alleles.extend(alt_alleles.iter().map(|a| a.as_slice()));
+    match record.set_alleles(&alleles) {
+        Ok(_) => true,
+        Err(e) => {
+            throw_error(ctx, exception, &e.to_string());
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn variant_get_alt(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
+        return make_undefined(ctx);
+    };
+    let alleles = record.alleles();
+    if alleles.len() == 2 {
+        // Common biallelic fast path: stack slice of 1 element, zero Vec allocation
+        let elem = [header_map.make_allele_string(ctx, alleles[1])];
+        return match make_array(ctx, &elem) {
+            Ok(arr) => arr as JSValueRef,
+            Err(e) => throw_error(ctx, exception, &e.message),
         };
-
-        self.header_map.0.borrow_mut().insert(key.to_string(), t);
-        Ok(t)
+    }
+    if alleles.len() <= 1 {
+        let elem = [make_string_from_ref(ctx, header_map.base_dot.as_raw())];
+        return match make_array(ctx, &elem) {
+            Ok(arr) => arr as JSValueRef,
+            Err(e) => throw_error(ctx, exception, &e.message),
+        };
+    }
+    match make_array_from_iter(
+        ctx,
+        alleles
+            .iter()
+            .skip(1)
+            .map(|&a| header_map.make_allele_string(ctx, a)),
+    ) {
+        Ok(arr) => arr as JSValueRef,
+        Err(e) => throw_error(ctx, exception, &e.message),
     }
 }
 
-use log::{debug, log_enabled, Level};
-
-// NEW helper functions
-fn handle_format_integer(
-    lua: &Lua,
-    v: &BufferBacked<'_, Vec<&[i32]>, Buffer>,
-    num: &bcf::header::TagLength,
-    sample_id: usize,
-    tag_bytes: &[u8],
-) -> mlua::Result<LuaValue> {
-    match num {
-        bcf::header::TagLength::Fixed(1) if tag_bytes != b"GT" => {
-            Ok(Value::Integer(v[sample_id][0]))
+unsafe extern "C" fn variant_set_alt(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    value: JSValueRef,
+    exception: *mut JSValueRef,
+) -> bool {
+    let Some(record) = get_variant_mut(ctx, object, exception) else {
+        return false;
+    };
+    let alts = match value_to_string_vec(ctx, value) {
+        Ok(v) => v,
+        Err(e) => {
+            throw_error(ctx, exception, &e.message);
+            return false;
         }
-        _ => {
-            let t = lua
-                .create_table_with_capacity(v[sample_id].len(), 0)
-                .expect("error creating table");
-            for (i, val) in v[sample_id].iter().enumerate() {
-                t.raw_set(i + 1, *val).expect("error setting value");
-            }
-            Ok(Value::Table(t))
-        }
-    }
-}
-
-fn handle_format_float(
-    lua: &Lua,
-    v: &BufferBacked<'_, Vec<&[f32]>, Buffer>,
-    num: &bcf::header::TagLength,
-    sample_id: usize,
-) -> mlua::Result<LuaValue> {
-    match num {
-        bcf::header::TagLength::Fixed(1) => Ok(Value::Number(v[sample_id][0] as f64)),
-        _ => {
-            let t = lua
-                .create_table_with_capacity(v[sample_id].len(), 0)
-                .expect("error creating table");
-            for (i, val) in v[sample_id].iter().enumerate() {
-                t.raw_set(i + 1, *val).expect("error setting value");
-            }
-            Ok(Value::Table(t))
-        }
-    }
-}
-
-fn handle_format_string(
-    lua: &Lua,
-    v: &BufferBacked<'_, Vec<&[u8]>, Buffer>,
-    num: &bcf::header::TagLength,
-    sample_id: usize,
-    tag: &str,
-) -> mlua::Result<LuaValue> {
-    match num {
-        bcf::header::TagLength::Fixed(1) => Ok(Value::String(
-            lua.create_string(unsafe { String::from_utf8_unchecked(v[sample_id].to_vec()) })
-                .expect("error creating string"),
-        )),
-        _ => {
-            warn!("string format tag {} is not fixed length", tag);
-            Ok(Value::Nil)
+    };
+    let Some(ref_slice) = record.alleles().first().copied() else {
+        throw_error(
+            ctx,
+            exception,
+            "cannot set ALT on variant with no REF allele",
+        );
+        return false;
+    };
+    let ref_allele = ref_slice.to_owned();
+    let mut alleles: Vec<&[u8]> = Vec::with_capacity(1 + alts.len());
+    alleles.push(&ref_allele);
+    alleles.extend(alts.iter().map(|a| a.as_bytes()));
+    match record.set_alleles(&alleles) {
+        Ok(_) => true,
+        Err(e) => {
+            throw_error(ctx, exception, &e.to_string());
+            false
         }
     }
 }
 
-pub fn register_variant(lua: &Lua) -> mlua::Result<()> {
-    lua.register_userdata_type::<Variant>(|reg| {
-        reg.add_meta_function(MetaMethod::ToString, |_lua, this: AnyUserData| {
-            let v = &this.borrow::<Variant>()?.record;
-            let mut kstr = rust_htslib::htslib::kstring_t {
-                l: 0,
-                m: 0,
-                s: std::ptr::null_mut(),
-            };
-            let h = v.header();
-            unsafe { rust_htslib::htslib::vcf_format(h.inner, v.inner(), &mut kstr) };
-            let s = unsafe {
-                String::from_utf8_unchecked(
-                    std::slice::from_raw_parts(kstr.s as *const u8, kstr.l as usize).to_vec(),
-                )
-            };
-            eprintln!("s: {}", s);
-
-            Ok(s)
-        });
-        reg.add_meta_function(
-            MetaMethod::Index,
-            |_lua, (_, name): (AnyUserData, String)| {
-                let msg = format!("field '{}' variant.{} not found", name, name);
-                Err::<LuaValue, mlua::Error>(mlua::Error::RuntimeError(msg))
-            },
-        );
-        reg.add_field_method_get("chrom", |_, this: &Variant| {
-            let c = this
-                .record
-                .rid()
-                .map(|id| this.record.header().rid2name(id))
-                .unwrap_or(Ok(b""))
-                .map(|c| unsafe { String::from_utf8_unchecked(c.to_vec()) });
-            c.map_err(|e| mlua::Error::ExternalError(Arc::new(e)))
-        });
-        reg.add_field_method_get("qual", |_, this: &Variant| Ok(this.record.qual()));
-        reg.add_field_method_set("qual", |_, this: &mut Variant, val: f32| {
-            this.record.set_qual(val);
-            Ok(())
-        });
-
-        reg.add_field_method_get("start", |_, this: &Variant| Ok(this.record.pos()));
-        reg.add_field_method_get("stop", |_, this: &Variant| Ok(this.record.end()));
-        reg.add_field_method_get("pos", |_, this: &Variant| Ok(this.record.pos()));
-        reg.add_field_method_set("pos", |_, this: &mut Variant, val: i64| {
-            this.record.set_pos(val);
-            Ok(())
-        });
-        reg.add_field_method_get("filters", |lua: &Lua, this: &Variant| {
-            let f = this.record.filters();
-            let t = lua.create_table().expect("error creating table");
-            let h = this.record.header();
-            for (i, id) in f.into_iter().enumerate() {
-                let filter = unsafe { String::from_utf8_unchecked(h.id_to_name(id)) };
-                t.raw_set(i + 1, filter).expect("error setting value");
-            }
-            Ok(Value::Table(t))
-        });
-        reg.add_field_method_set(
-            "filters",
-            |_, this: &mut Variant, filter: String| match this
-                .record
-                .set_filters(&[filter.as_bytes()])
-            {
-                Err(e) => Err(mlua::Error::ExternalError(Arc::new(e))),
-                Ok(_) => Ok(()),
-            },
-        );
-        reg.add_field_method_get("id", |lua: &Lua, this: &Variant| {
-            let id = this.record.id();
-            Ok(Value::String(unsafe {
-                lua.create_string(String::from_utf8_unchecked(id.to_vec()))?
-            }))
-        });
-        reg.add_field_method_set(
-            "id",
-            |_lua: &Lua, this: &mut Variant, val: String| match this.record.set_id(val.as_bytes()) {
-                Err(e) => Err(mlua::Error::ExternalError(Arc::new(e))),
-                Ok(_) => Ok(()),
-            },
-        );
-
-        reg.add_field_method_get("REF", |lua: &Lua, this: &Variant| {
-            let ref_allele = this.record.alleles()[0];
-            Ok(Value::String(unsafe {
-                lua.create_string(String::from_utf8_unchecked(ref_allele.to_vec()))?
-            }))
-        });
-        reg.add_field_method_set("REF", |_lua: &Lua, this: &mut Variant, val: String| {
-            let mut alleles = vec![val.as_bytes()];
-            let alt_alleles = this
-                .record
-                .alleles()
-                .iter()
-                .skip(1)
-                .map(|&a| a.to_owned())
-                .collect::<Vec<_>>();
-            alleles.extend(alt_alleles.iter().map(|a| &a[..]));
-
-            match this.record.set_alleles(&alleles) {
-                Ok(_) => Ok(()),
-                Err(e) => Err(mlua::Error::ExternalError(Arc::new(e))),
-            }
-        });
-        reg.add_field_method_set("ALT", |_lua: &Lua, this: &mut Variant, val: Vec<String>| {
-            let ref_allele = this.record.alleles()[0].to_owned();
-            let mut alleles = vec![&ref_allele[..]];
-            alleles.extend(val.iter().map(|a| a.as_bytes()));
-
-            match this.record.set_alleles(&alleles) {
-                Ok(_) => Ok(()),
-                Err(e) => Err(mlua::Error::ExternalError(Arc::new(e))),
-            }
-        });
-
-        reg.add_field_method_get("ALT", |lua: &Lua, this: &Variant| {
-            let alt_alleles = this.record.alleles();
-            let count = alt_alleles.len() - 1;
-            let t = lua
-                .create_table_with_capacity(count, 0)
-                .expect("error creating table");
-            for (i, allele) in alt_alleles.iter().skip(1).enumerate() {
-                t.raw_set(i + 1, unsafe {
-                    String::from_utf8_unchecked(allele.to_vec())
-                })
-                .expect("error setting value");
-            }
-            if t.is_empty() {
-                t.raw_set(1, lua.create_string(b".")?)
-                    .expect("error setting value");
-            }
-            Ok(Value::Table(t))
-        });
-        reg.add_field_method_get("FILTER", |lua: &Lua, this: &Variant| {
-            let f = this.record.filters();
-            let h = this.record.header();
-            if let Some(filter) = f.into_iter().next() {
-                let filter = unsafe { String::from_utf8_unchecked(h.id_to_name(filter)) };
-                return Ok(Value::String(lua.create_string(&filter)?));
-            }
-            Ok(Value::Nil)
-        });
-        reg.add_field_method_set(
-            "FILTER",
-            |_lua, this: &mut Variant, filter: String| match this
-                .record
-                .set_filters(&[filter.as_bytes()])
-            {
-                Err(e) => Err(mlua::Error::ExternalError(Arc::new(e))),
-                Ok(_) => Ok(()),
-            },
-        );
-        reg.add_field_method_get("genotypes", |_lua: &Lua, this: &Variant| {
-            let genotypes = this.record.format(b"GT");
-            match genotypes.integer() {
-                Ok(genotypes) => {
-                    let sb = crate::genotypes::Genotypes(Arc::new(Mutex::new(
-                        crate::genotypes::I32Buffer(genotypes),
-                    )));
-                    Ok(sb)
-                }
-                Err(e) => Err(mlua::Error::RuntimeError(e.to_string())),
-            }
-        });
-
-        reg.add_method("format", |lua: &Lua, this: &Variant, format: String| {
-            let fmt = this.record.format(format.as_bytes());
-            let typ = this.record.header().format_type(format.as_bytes());
-            let (typ, num) = match typ {
-                Err(e) => return Err(mlua::Error::ExternalError(Arc::new(e))),
-                Ok(typ) => typ,
-            };
-            let n_samples = this.record.sample_count() as usize;
-            let t = lua
-                .create_table_with_capacity(n_samples, 0)
-                .expect("error creating table");
-            match typ {
-                bcf::header::TagType::Integer => fmt
-                    .integer()
-                    .map(|v| {
-                        if matches!(num, bcf::header::TagLength::Fixed(1)) {
-                            for (i, vals) in v.iter().enumerate() {
-                                t.raw_set(i + 1, vals[0]).expect("error setting value");
-                            }
-                        } else {
-                            for (i, vals) in v.iter().enumerate() {
-                                let ti = lua
-                                    .create_table_with_capacity(vals.len(), 0)
-                                    .expect("error creating table");
-                                for (j, val) in vals.iter().enumerate() {
-                                    ti.raw_set(j + 1, *val).expect("error setting value");
-                                }
-                                t.raw_set(i + 1, ti).expect("error setting value");
-                            }
-                        }
-                        Ok::<LuaValue, mlua::Error>(Value::Table(t))
-                    })
-                    .map_err(|e| mlua::Error::ExternalError(Arc::new(e))),
-                bcf::header::TagType::Float => fmt
-                    .float()
-                    .map(|v| {
-                        if matches!(num, bcf::header::TagLength::Fixed(1)) {
-                            for (i, vals) in v.iter().enumerate() {
-                                t.raw_set(i + 1, vals[0]).expect("error setting value");
-                            }
-                        } else {
-                            for (i, vals) in v.iter().enumerate() {
-                                let ti = lua
-                                    .create_table_with_capacity(vals.len(), 0)
-                                    .expect("error creating table");
-                                for (j, val) in vals.iter().enumerate() {
-                                    ti.raw_set(j + 1, *val).expect("error setting value");
-                                }
-                                t.raw_set(i + 1, ti).expect("error setting value");
-                            }
-                        }
-                        Ok::<LuaValue, mlua::Error>(Value::Table(t))
-                    })
-                    .map_err(|e| mlua::Error::ExternalError(Arc::new(e))),
-
-                bcf::header::TagType::String => Ok(fmt.string().map_or_else(
-                    |_e| {
-                        if log_enabled!(Level::Debug) {
-                            debug!("format tag {} not found", format);
-                        }
-                        Ok(Value::Nil)
-                    },
-                    |v| {
-                        for (i, vals) in v.iter().enumerate() {
-                            t.raw_set(i + 1, unsafe { String::from_utf8_unchecked(vals.to_vec()) })
-                                .expect("error setting value");
-                        }
-                        Ok::<LuaValue, mlua::Error>(Value::Table(t))
-                    },
-                )),
-
-                _ => unimplemented!("format type {:?}", typ),
-            }
-        });
-
-        reg.add_method(
-            "info",
-            |lua: &Lua, this: &Variant, (key, index): (String, Option<usize>)| {
-                let bkey = key.as_bytes();
-                let b = Buffer::new();
-                let mut info = this.record.info_shared_buffer(bkey, b);
-                let typ = this.info_type(&key);
-                let (typ, num) = match typ {
-                    Err(e) => {
-                        error!("info tag '{}' not found in VCF", key);
-                        return Err(mlua::Error::ExternalError(Arc::new(e)));
-                    }
-                    Ok(typ) => typ,
-                };
-                match typ {
-                    bcf::header::TagType::Integer => info
-                        .integer()
-                        .map(|v| handle_integer_info(lua, v, num, index))
-                        .map_err(|e| mlua::Error::ExternalError(Arc::new(e))),
-                    bcf::header::TagType::Float => info
-                        .float()
-                        .map(|v| handle_float_info(lua, v, num, index))
-                        .map_err(|e| mlua::Error::ExternalError(Arc::new(e))),
-                    bcf::header::TagType::String => info
-                        .string()
-                        .map(|v| handle_string_info(lua, v, num, index))
-                        .map_err(|e| mlua::Error::ExternalError(Arc::new(e))),
-                    bcf::header::TagType::Flag => info
-                        .flag()
-                        .map(|v| Ok::<LuaValue, mlua::Error>(Value::Boolean(v)))
-                        .map_err(|e| mlua::Error::ExternalError(Arc::new(e))),
-                }
-            },
-        );
-        reg.add_method(
-            "sample",
-            |lua: &Lua, this: &Variant, sample_name: String| {
-                let sample_id = match this.record.header().sample_id(sample_name.as_bytes()) {
-                    Some(id) => id,
-                    None => {
-                        let msg = format!("sample '{}' not found in VCF", sample_name);
-                        return Err(mlua::Error::RuntimeError(msg));
-                    }
-                };
-                // get all format fields for this sample.
-                let sample = lua.create_table().expect("error creating table");
-
-                for r in this.record.header().header_records().iter() {
-                    if let bcf::header::HeaderRecord::Format { key: _, values } = r {
-                        let tag = &values["ID"];
-                        let tag_bytes = tag.as_bytes();
-                        let fmt = this.record.format(tag_bytes);
-                        let typ = this.record.header().format_type(tag_bytes);
-                        let (typ, num) = match typ {
-                            Err(e) => {
-                                error!("format tag '{}' error: {:?}", tag, e);
-                                continue;
-                            }
-                            Ok(typ) => typ,
-                        };
-
-                        // Call helper functions based on TagType
-                        let value = match (typ, tag_bytes) {
-                            (bcf::header::TagType::Integer, _)
-                            | (bcf::header::TagType::String, b"GT") => {
-                                let v = fmt.integer();
-                                match v {
-                                    Err(Error::BcfMissingTag { tag: _, record: _ }) => {
-                                        continue;
-                                    }
-                                    Err(e) => {
-                                        error!("format tag '{}' error: {:?}", tag, e);
-                                        continue;
-                                    }
-                                    Ok(v) => {
-                                        handle_format_integer(lua, &v, &num, sample_id, tag_bytes)
-                                            .map_err(|e| mlua::Error::ExternalError(Arc::new(e)))
-                                    }
-                                }
-                            }
-                            (bcf::header::TagType::Float, _) => {
-                                let v = fmt.float();
-                                match v {
-                                    Err(Error::BcfMissingTag { tag: _, record: _ }) => {
-                                        continue;
-                                    }
-                                    Err(e) => {
-                                        error!("format tag '{}' error: {:?}", tag, e);
-                                        continue;
-                                    }
-                                    Ok(v) => handle_format_float(lua, &v, &num, sample_id)
-                                        .map_err(|e| mlua::Error::ExternalError(Arc::new(e))),
-                                }
-                            }
-                            (bcf::header::TagType::String, _) => {
-                                let v = fmt.string();
-                                match v {
-                                    Err(Error::BcfMissingTag { tag: _, record: _ }) => continue,
-                                    Err(e) => {
-                                        error!("format tag '{}' error: {:?}", tag, e);
-                                        continue;
-                                    }
-                                    Ok(v) => handle_format_string(lua, &v, &num, sample_id, tag)
-                                        .map_err(|e| mlua::Error::ExternalError(Arc::new(e))),
-                                }
-                            }
-
-                            _ => Ok(Value::Nil),
-                        };
-
-                        if tag_bytes == b"GT" {
-                            let gt = match value {
-                                Ok(Value::Table(ref t)) => t,
-                                _ => continue,
-                            };
-                            let mut phases = vec![];
-                            let mut alts = 0;
-                            for i in 1..=gt.len().expect("error getting GT length") {
-                                let allele = gt.get::<i64>(i).expect("error getting allele");
-                                phases.push(allele & 1 == 1);
-                                alts += (allele >> 1) - 1;
-                                gt.raw_set(i, (allele >> 1) - 1)
-                                    .expect("error setting value in GT table");
-                            }
-                            sample
-                                .raw_set("phase", phases)
-                                .expect("error setting genotype phases");
-                            sample
-                                .raw_set("alts", alts)
-                                .expect("error setting genotype alts");
-                        }
-                        match value {
-                            Ok(val) => sample
-                                .raw_set(tag.to_string(), val)
-                                .expect("error setting value"),
-                            Err(e) => info!("format tag {} not found. {}", tag, e),
-                        }
-                    }
-                }
-                Ok(sample)
-            },
-        );
-
-        reg.add_method(
-            "samples",
-            |lua: &Lua, this: &Variant, fields: Option<HashMap<String, bool>>| {
-                let mut samples = HashMap::new();
-
-                // Create a table for each sample
-                let sample_names = this
-                    .record
-                    .header()
-                    .samples()
-                    .iter()
-                    .map(|s| unsafe { String::from_utf8_unchecked(s.to_vec()) })
-                    .collect::<Vec<_>>();
-                for sample_name in sample_names.iter() {
-                    samples.insert(sample_name.to_string(), HashMap::new());
-                }
-
-                // Process all format fields
-                for r in this.record.header().header_records().iter() {
-                    if let bcf::header::HeaderRecord::Format { key: _, values } = r {
-                        let tag = &values["ID"];
-                        let tag_bytes = tag.as_bytes();
-
-                        // Skip if not GT and not in requested fields
-                        if tag_bytes != b"GT" {
-                            if let Some(ref fields) = fields {
-                                let should_include =
-                                    fields.get(tag.to_string().as_str()).unwrap_or(&false);
-                                if !should_include {
-                                    continue;
-                                }
-                            }
-                        }
-
-                        let fmt = this.record.format(tag_bytes);
-                        let typ = this.record.header().format_type(tag_bytes);
-                        let (typ, num) = match typ {
-                            Err(e) => {
-                                error!("format tag '{}' error: {:?}", tag, e);
-                                continue;
-                            }
-                            Ok(typ) => typ,
-                        };
-
-                        // Process each format field type
-                        match (typ, tag_bytes) {
-                            (bcf::header::TagType::Integer, _)
-                            | (bcf::header::TagType::String, b"GT") => {
-                                let v = fmt.integer();
-                                match v {
-                                    Err(Error::BcfMissingTag { tag: _, record: _ }) => continue,
-                                    Err(e) => {
-                                        error!("format tag '{}' error: {:?}", tag, e);
-                                        continue;
-                                    }
-                                    Ok(v) => {
-                                        for (sample_id, sample_name) in
-                                            sample_names.iter().enumerate()
-                                        {
-                                            let sample = samples
-                                                .get_mut(sample_name)
-                                                .expect("error getting sample map");
-
-                                            let value = handle_format_integer(
-                                                lua, &v, &num, sample_id, tag_bytes,
-                                            )
-                                            .expect("error handling integer format");
-
-                                            if tag_bytes == b"GT" {
-                                                if let Value::Table(ref gt) = value {
-                                                    let mut phases = Vec::with_capacity(2);
-                                                    let mut alts = 0;
-                                                    for i in 1..=gt
-                                                        .len()
-                                                        .expect("error getting GT length")
-                                                    {
-                                                        let allele = gt
-                                                            .get::<i64>(i)
-                                                            .expect("error getting allele");
-                                                        phases.push(allele & 1 == 1);
-                                                        alts += (allele >> 1) - 1;
-                                                        gt.raw_set(i, (allele >> 1) - 1).expect(
-                                                            "error setting value in GT table",
-                                                        );
-                                                    }
-                                                    let phases_table = lua
-                                                        .create_table()
-                                                        .expect("error creating table");
-                                                    for (i, phase) in phases.iter().enumerate() {
-                                                        phases_table
-                                                            .raw_set(i + 1, *phase)
-                                                            .expect("error setting phase");
-                                                    }
-                                                    sample.insert(
-                                                        "phase".to_string(),
-                                                        Value::Table(phases_table),
-                                                    );
-                                                    sample.insert(
-                                                        "alts".to_string(),
-                                                        Value::Integer(alts as i32),
-                                                    );
-                                                }
-                                            }
-                                            sample.insert(tag.to_string(), value);
-                                        }
-                                    }
-                                }
-                            }
-                            (bcf::header::TagType::Float, _) => {
-                                let v = fmt.float();
-                                match v {
-                                    Err(Error::BcfMissingTag { tag: _, record: _ }) => continue,
-                                    Err(e) => {
-                                        error!("format tag '{}' error: {:?}", tag, e);
-                                        continue;
-                                    }
-                                    Ok(v) => {
-                                        for (sample_id, sample_name) in
-                                            sample_names.iter().enumerate()
-                                        {
-                                            let sample = samples
-                                                .get_mut(sample_name)
-                                                .expect("error getting sample map");
-
-                                            let value =
-                                                handle_format_float(lua, &v, &num, sample_id)
-                                                    .expect("error handling float format");
-                                            sample.insert(tag.to_string(), value);
-                                        }
-                                    }
-                                }
-                            }
-                            (bcf::header::TagType::String, _) => {
-                                let v = fmt.string();
-                                match v {
-                                    Err(Error::BcfMissingTag { tag: _, record: _ }) => continue,
-                                    Err(e) => {
-                                        error!("format tag '{}' error: {:?}", tag, e);
-                                        continue;
-                                    }
-                                    Ok(v) => {
-                                        for (sample_id, sample_name) in
-                                            sample_names.iter().enumerate()
-                                        {
-                                            let sample = samples
-                                                .get_mut(sample_name)
-                                                .expect("error getting sample map");
-
-                                            let value =
-                                                handle_format_string(lua, &v, &num, sample_id, tag)
-                                                    .expect("error handling string format");
-                                            sample.insert(tag.to_string(), value);
-                                        }
-                                    }
-                                }
-                            }
-                            _ => continue,
-                        }
-                    }
-                }
-                Ok(samples)
-            },
-        );
-    })
+unsafe extern "C" fn variant_get_filter(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
+        return make_undefined(ctx);
+    };
+    if let Some(id) = record.filters().next() {
+        return header_map.make_filter_string(ctx, record, id);
+    }
+    make_null(ctx)
 }
 
-fn handle_integer_info(
-    lua: &Lua,
-    v: Option<BufferBacked<'_, &[i32], Buffer>>,
-    num: TagLength,
-    index: Option<usize>,
-) -> mlua::Result<LuaValue> {
-    match v {
-        Some(v) => match (num, index) {
-            (bcf::header::TagLength::Fixed(1), None) => Ok(Value::Integer(v[0])),
-            (_, Some(i)) => Ok(Value::Integer(v[i])),
-            _ => {
-                let t = lua.create_table()?;
-                for (i, val) in v.iter().enumerate() {
-                    t.raw_set(i + 1, *val)?;
-                }
-                Ok(Value::Table(t))
-            }
-        },
-        None => Ok(Value::Nil),
+unsafe extern "C" fn variant_set_filter(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    value: JSValueRef,
+    exception: *mut JSValueRef,
+) -> bool {
+    let Some(record) = get_variant_mut(ctx, object, exception) else {
+        return false;
+    };
+    let filter = match value_to_string(ctx, value) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_error(ctx, exception, &e.message);
+            return false;
+        }
+    };
+    match record.set_filters(&[filter.as_bytes()]) {
+        Ok(_) => true,
+        Err(e) => {
+            throw_error(ctx, exception, &e.to_string());
+            false
+        }
     }
 }
 
-fn handle_float_info(
-    lua: &Lua,
-    v: Option<BufferBacked<'_, &[f32], Buffer>>,
-    num: TagLength,
-    index: Option<usize>,
-) -> mlua::Result<LuaValue> {
-    match v {
-        Some(v) => match (num, index) {
-            (bcf::header::TagLength::Fixed(1), None) => Ok(Value::Number(f64::from(v[0]))),
-            (_, Some(i)) => Ok(Value::Number(f64::from(v[i]))),
-            _ => {
-                let t = lua.create_table()?;
-                for (i, val) in v.iter().enumerate() {
-                    t.raw_set(i + 1, f64::from(*val))?;
-                }
-                Ok(Value::Table(t))
-            }
-        },
-        None => Ok(Value::Nil),
+unsafe extern "C" fn variant_get_filters(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
+        return make_undefined(ctx);
+    };
+    match make_array_from_iter(
+        ctx,
+        record
+            .filters()
+            .map(|id| header_map.make_filter_string(ctx, record, id)),
+    ) {
+        Ok(arr) => arr as JSValueRef,
+        Err(e) => throw_error(ctx, exception, &e.message),
     }
 }
 
-fn handle_string_info(
-    lua: &Lua,
+unsafe extern "C" fn variant_set_filters(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    value: JSValueRef,
+    exception: *mut JSValueRef,
+) -> bool {
+    let Some(record) = get_variant_mut(ctx, object, exception) else {
+        return false;
+    };
+    let filters: Vec<String> = if sys::JSValueIsArray(ctx, value) {
+        match value_to_string_vec(ctx, value) {
+            Ok(v) => v,
+            Err(e) => {
+                throw_error(ctx, exception, &e.message);
+                return false;
+            }
+        }
+    } else {
+        match value_to_string(ctx, value) {
+            Ok(s) => vec![s],
+            Err(e) => {
+                throw_error(ctx, exception, &e.message);
+                return false;
+            }
+        }
+    };
+    let bytes: Vec<&[u8]> = filters.iter().map(|s| s.as_bytes()).collect();
+    match record.set_filters(&bytes) {
+        Ok(_) => true,
+        Err(e) => {
+            throw_error(ctx, exception, &e.to_string());
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn variant_get_genotypes(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    _property_name: JSStringRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, _)) = get_variant(ctx, object, exception) else {
+        return make_undefined(ctx);
+    };
+    crate::genotypes::make_genotypes_object(ctx, record, exception)
+}
+
+// ---------------------------------------------------------------------------
+// INFO & FORMAT helpers
+// ---------------------------------------------------------------------------
+
+unsafe fn handle_string_info(
+    ctx: JSContextRef,
     v: Option<BufferBacked<'_, Vec<&[u8]>, Buffer>>,
     num: TagLength,
     index: Option<usize>,
-) -> mlua::Result<LuaValue> {
+    exception: *mut JSValueRef,
+) -> JSValueRef {
     match v {
         Some(v) => match (num, index) {
-            (bcf::header::TagLength::Fixed(1), None) => {
-                Ok(Value::String(lua.create_string(unsafe {
-                    String::from_utf8_unchecked(v[0].to_vec())
-                })?))
-            }
-            (_, Some(i)) => {
-                Ok(Value::String(lua.create_string(unsafe {
-                    String::from_utf8_unchecked(v[i].to_vec())
-                })?))
-            }
+            (TagLength::Fixed(1), None) => make_string(ctx, &String::from_utf8_lossy(v[0])),
+            (_, Some(i)) => match v.get(i) {
+                Some(s) => make_string(ctx, &String::from_utf8_lossy(s)),
+                None => make_null(ctx),
+            },
             _ => {
-                let t = lua.create_table()?;
-                for (i, s) in v.iter().enumerate() {
-                    t.raw_set(i + 1, unsafe { String::from_utf8_unchecked(s.to_vec()) })?;
+                match make_array_from_iter(
+                    ctx,
+                    v.iter()
+                        .map(|s| make_string(ctx, &String::from_utf8_lossy(s))),
+                ) {
+                    Ok(arr) => arr as JSValueRef,
+                    Err(e) => throw_error(ctx, exception, &e.message),
                 }
-                Ok(Value::Table(t))
             }
         },
-        None => Ok(Value::Nil),
+        None => make_null(ctx),
     }
+}
+
+unsafe fn handle_format_integer(
+    ctx: JSContextRef,
+    v: &BufferBacked<'_, Vec<&[i32]>, Buffer>,
+    num: &TagLength,
+    sample_id: usize,
+    is_gt: bool,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    match num {
+        TagLength::Fixed(1) if !is_gt => make_number(ctx, v[sample_id][0] as f64),
+        _ => {
+            let elems: Vec<JSValueRef> = v[sample_id]
+                .iter()
+                .map(|&val| make_number(ctx, val as f64))
+                .collect();
+            match make_array(ctx, &elems) {
+                Ok(arr) => arr as JSValueRef,
+                Err(e) => throw_error(ctx, exception, &e.message),
+            }
+        }
+    }
+}
+
+unsafe fn handle_format_float(
+    ctx: JSContextRef,
+    v: &BufferBacked<'_, Vec<&[f32]>, Buffer>,
+    num: &TagLength,
+    sample_id: usize,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    match num {
+        TagLength::Fixed(1) => make_number(ctx, f64::from(v[sample_id][0])),
+        _ => {
+            let elems: Vec<JSValueRef> = v[sample_id]
+                .iter()
+                .map(|&val| make_number(ctx, f64::from(val)))
+                .collect();
+            match make_array(ctx, &elems) {
+                Ok(arr) => arr as JSValueRef,
+                Err(e) => throw_error(ctx, exception, &e.message),
+            }
+        }
+    }
+}
+
+unsafe fn handle_format_string(
+    ctx: JSContextRef,
+    v: &BufferBacked<'_, Vec<&[u8]>, Buffer>,
+    num: &TagLength,
+    sample_id: usize,
+    tag: &str,
+) -> JSValueRef {
+    match num {
+        TagLength::Fixed(1) => make_string(ctx, &String::from_utf8_lossy(v[sample_id])),
+        _ => {
+            warn!("string format tag {} is not fixed length", tag);
+            make_null(ctx)
+        }
+    }
+}
+
+/// Populate `GT`, `phase`, and `alts` on a JS sample object from raw BCF GT integers.
+unsafe fn populate_sample_gt(
+    ctx: JSContextRef,
+    header_map: &HeaderMap,
+    sample_obj: JSObjectRef,
+    raw_alleles: &[i32],
+    exception: *mut JSValueRef,
+) -> bool {
+    let mut gt_vals = [ptr::null(); 8];
+    let mut phase_vals = [ptr::null(); 8];
+    let mut count = 0usize;
+    let mut gt_heap: Option<Vec<JSValueRef>> = None;
+    let mut phase_heap: Option<Vec<JSValueRef>> = None;
+    let mut alts: i32 = 0;
+
+    for &raw in raw_alleles {
+        if raw == rust_htslib::htslib::bcf_int32_vector_end {
+            break;
+        }
+        let ga = GenotypeAllele::from(raw);
+        let phased = matches!(
+            ga,
+            GenotypeAllele::Phased(_) | GenotypeAllele::PhasedMissing
+        );
+        let pval = make_bool(ctx, phased);
+        let aval = match ga {
+            GenotypeAllele::Phased(i) | GenotypeAllele::Unphased(i) => {
+                if i > 0 {
+                    alts += 1;
+                }
+                make_number(ctx, i as f64)
+            }
+            GenotypeAllele::PhasedMissing | GenotypeAllele::UnphasedMissing => make_null(ctx),
+        };
+        if let (Some(gh), Some(ph)) = (gt_heap.as_mut(), phase_heap.as_mut()) {
+            gh.push(aval);
+            ph.push(pval);
+        } else if count < 8 {
+            gt_vals[count] = aval;
+            phase_vals[count] = pval;
+            count += 1;
+        } else {
+            let mut gh = Vec::with_capacity(raw_alleles.len());
+            gh.extend_from_slice(&gt_vals);
+            gh.push(aval);
+            let mut ph = Vec::with_capacity(raw_alleles.len());
+            ph.extend_from_slice(&phase_vals);
+            ph.push(pval);
+            gt_heap = Some(gh);
+            phase_heap = Some(ph);
+        }
+    }
+
+    let gt_slice = match &gt_heap {
+        Some(v) => v.as_slice(),
+        None => &gt_vals[..count],
+    };
+    let phase_slice = match &phase_heap {
+        Some(v) => v.as_slice(),
+        None => &phase_vals[..count],
+    };
+
+    let gt_arr = match make_array(ctx, gt_slice) {
+        Ok(a) => a as JSValueRef,
+        Err(e) => {
+            throw_error(ctx, exception, &e.message);
+            return false;
+        }
+    };
+    let phase_arr = match make_array(ctx, phase_slice) {
+        Ok(a) => a as JSValueRef,
+        Err(e) => {
+            throw_error(ctx, exception, &e.message);
+            return false;
+        }
+    };
+
+    if let Err(e) = set_property_raw(ctx, sample_obj, header_map.key_gt.as_raw(), gt_arr) {
+        throw_error(ctx, exception, &e.message);
+        return false;
+    }
+    if let Err(e) = set_property_raw(ctx, sample_obj, header_map.key_phase.as_raw(), phase_arr) {
+        throw_error(ctx, exception, &e.message);
+        return false;
+    }
+    if let Err(e) = set_property_raw(
+        ctx,
+        sample_obj,
+        header_map.key_alts.as_raw(),
+        make_number(ctx, alts as f64),
+    ) {
+        throw_error(ctx, exception, &e.message);
+        return false;
+    }
+    true
+}
+
+/// Helper to pass a short tag name as a NUL-terminated `*const c_char` without heap allocation.
+#[inline]
+fn with_c_tag<R>(tag: &str, f: impl FnOnce(*const c_char) -> R) -> R {
+    let bytes = tag.as_bytes();
+    if bytes.len() < 64 && !bytes.contains(&0) {
+        let mut buf = [0u8; 64];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        buf[bytes.len()] = 0;
+        return f(buf.as_ptr() as *const c_char);
+    }
+    let cstr = std::ffi::CString::new(tag).unwrap_or_default();
+    f(cstr.as_ptr())
+}
+
+// ---------------------------------------------------------------------------
+// Methods
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn variant_info(
+    ctx: JSContextRef,
+    _function: JSObjectRef,
+    this_object: JSObjectRef,
+    argument_count: usize,
+    arguments: *const JSValueRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, header_map)) = get_variant(ctx, this_object, exception) else {
+        return make_undefined(ctx);
+    };
+    if argument_count < 1 {
+        return throw_error(ctx, exception, "variant.info requires a field name");
+    }
+    let args = std::slice::from_raw_parts(arguments, argument_count);
+    let index = if argument_count >= 2
+        && !sys::JSValueIsUndefined(ctx, args[1])
+        && !sys::JSValueIsNull(ctx, args[1])
+    {
+        match value_to_number(ctx, args[1]) {
+            Ok(n) if n.is_finite() && n >= 0.0 => Some(n as usize),
+            Ok(n) => {
+                return throw_error(
+                    ctx,
+                    exception,
+                    &format!("invalid index {} in variant.info", n),
+                )
+            }
+            Err(e) => return throw_error(ctx, exception, &e.message),
+        }
+    } else {
+        None
+    };
+
+    let res = with_value_utf8(ctx, args[0], |key| {
+        let (typ, num) = match header_map.info_type(record, key) {
+            Ok(t) => t,
+            Err(e) => {
+                error!("info tag '{}' not found in VCF", key);
+                return throw_error(ctx, exception, &e.to_string());
+            }
+        };
+
+        match typ {
+            TagType::Integer => {
+                let mut buf = header_map.info_buf.borrow_mut();
+                let n = with_c_tag(key, |ctag| {
+                    rust_htslib::htslib::bcf_get_info_values(
+                        record.header().inner,
+                        record.inner() as *const _ as *mut _,
+                        ctag,
+                        &mut buf.dst,
+                        &mut buf.ndst,
+                        rust_htslib::htslib::BCF_HT_INT as i32,
+                    )
+                });
+                if n <= 0 {
+                    return make_null(ctx);
+                }
+                let slice = std::slice::from_raw_parts(buf.dst as *const i32, n as usize);
+                match (num, index) {
+                    (TagLength::Fixed(1), None) => make_number(ctx, slice[0] as f64),
+                    (_, Some(i)) => match slice.get(i) {
+                        Some(&val) => make_number(ctx, val as f64),
+                        None => make_null(ctx),
+                    },
+                    _ => {
+                        let elems: Vec<JSValueRef> = slice
+                            .iter()
+                            .map(|&val| make_number(ctx, val as f64))
+                            .collect();
+                        match make_array(ctx, &elems) {
+                            Ok(arr) => arr as JSValueRef,
+                            Err(e) => throw_error(ctx, exception, &e.message),
+                        }
+                    }
+                }
+            }
+            TagType::Float => {
+                let mut buf = header_map.info_buf.borrow_mut();
+                let n = with_c_tag(key, |ctag| {
+                    rust_htslib::htslib::bcf_get_info_values(
+                        record.header().inner,
+                        record.inner() as *const _ as *mut _,
+                        ctag,
+                        &mut buf.dst,
+                        &mut buf.ndst,
+                        rust_htslib::htslib::BCF_HT_REAL as i32,
+                    )
+                });
+                if n <= 0 {
+                    return make_null(ctx);
+                }
+                let slice = std::slice::from_raw_parts(buf.dst as *const f32, n as usize);
+                match (num, index) {
+                    (TagLength::Fixed(1), None) => make_number(ctx, f64::from(slice[0])),
+                    (_, Some(i)) => match slice.get(i) {
+                        Some(&val) => make_number(ctx, f64::from(val)),
+                        None => make_null(ctx),
+                    },
+                    _ => {
+                        let elems: Vec<JSValueRef> = slice
+                            .iter()
+                            .map(|&val| make_number(ctx, f64::from(val)))
+                            .collect();
+                        match make_array(ctx, &elems) {
+                            Ok(arr) => arr as JSValueRef,
+                            Err(e) => throw_error(ctx, exception, &e.message),
+                        }
+                    }
+                }
+            }
+            TagType::Flag => {
+                let mut ndst: i32 = 0;
+                let n = with_c_tag(key, |ctag| {
+                    rust_htslib::htslib::bcf_get_info_values(
+                        record.header().inner,
+                        record.inner() as *const _ as *mut _,
+                        ctag,
+                        ptr::null_mut(),
+                        &mut ndst,
+                        rust_htslib::htslib::BCF_HT_FLAG as i32,
+                    )
+                });
+                make_bool(ctx, n > 0)
+            }
+            TagType::String => {
+                let b = Buffer::new();
+                let info = record.info_shared_buffer(key.as_bytes(), b);
+                match info.string() {
+                    Ok(v) => handle_string_info(ctx, v, num, index, exception),
+                    Err(e) => throw_error(ctx, exception, &e.to_string()),
+                }
+            }
+        }
+    });
+
+    match res {
+        Ok(v) => v,
+        Err(e) => throw_error(ctx, exception, &e.message),
+    }
+}
+
+/// Build an array with one sub-array of numbers per sample.
+///
+/// Each sub-array goes into a protected [`ArrayBuilder`] as soon as it is made: holding them in a
+/// `Vec` would hide them from the GC while later ones are allocated.
+unsafe fn make_nested_number_array<'a, T: Copy + 'a>(
+    ctx: JSContextRef,
+    rows: impl Iterator<Item = &'a [T]>,
+    conv: impl Fn(T) -> f64,
+) -> jsc::JsResult<JSObjectRef> {
+    let mut out = ArrayBuilder::new(ctx)?;
+    let mut sub: Vec<JSValueRef> = Vec::new();
+    for vals in rows {
+        sub.clear();
+        sub.extend(vals.iter().map(|&x| make_number(ctx, conv(x))));
+        out.push(make_array(ctx, &sub)? as JSValueRef)?;
+    }
+    Ok(out.finish())
+}
+
+unsafe extern "C" fn variant_format(
+    ctx: JSContextRef,
+    _function: JSObjectRef,
+    this_object: JSObjectRef,
+    argument_count: usize,
+    arguments: *const JSValueRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, header_map)) = get_variant(ctx, this_object, exception) else {
+        return make_undefined(ctx);
+    };
+    if argument_count < 1 {
+        return throw_error(ctx, exception, "variant.format requires a field name");
+    }
+    let res = with_value_utf8(ctx, *arguments, |format_name| {
+        let (typ, num) = match header_map.format_type(record, format_name) {
+            Ok(t) => t,
+            Err(e) => return throw_error(ctx, exception, &e.to_string()),
+        };
+        let fmt = record.format(format_name.as_bytes());
+        match typ {
+            TagType::Integer => match fmt.integer() {
+                Ok(v) => {
+                    let arr = if matches!(num, TagLength::Fixed(1)) {
+                        // Numbers are immediates, so a plain Vec is GC-safe here.
+                        let elems: Vec<JSValueRef> = v
+                            .iter()
+                            .map(|vals| make_number(ctx, vals[0] as f64))
+                            .collect();
+                        make_array(ctx, &elems)
+                    } else {
+                        make_nested_number_array(ctx, v.iter().copied(), |x| x as f64)
+                    };
+                    match arr {
+                        Ok(arr) => arr as JSValueRef,
+                        Err(e) => throw_error(ctx, exception, &e.message),
+                    }
+                }
+                Err(e) => throw_error(ctx, exception, &e.to_string()),
+            },
+            TagType::Float => match fmt.float() {
+                Ok(v) => {
+                    let arr = if matches!(num, TagLength::Fixed(1)) {
+                        // Numbers are immediates, so a plain Vec is GC-safe here.
+                        let elems: Vec<JSValueRef> = v
+                            .iter()
+                            .map(|vals| make_number(ctx, f64::from(vals[0])))
+                            .collect();
+                        make_array(ctx, &elems)
+                    } else {
+                        make_nested_number_array(ctx, v.iter().copied(), f64::from)
+                    };
+                    match arr {
+                        Ok(arr) => arr as JSValueRef,
+                        Err(e) => throw_error(ctx, exception, &e.message),
+                    }
+                }
+                Err(e) => throw_error(ctx, exception, &e.to_string()),
+            },
+            TagType::String => match fmt.string() {
+                Ok(v) => {
+                    match make_array_from_iter(
+                        ctx,
+                        v.iter()
+                            .map(|vals| make_string(ctx, &String::from_utf8_lossy(vals))),
+                    ) {
+                        Ok(arr) => arr as JSValueRef,
+                        Err(e) => throw_error(ctx, exception, &e.message),
+                    }
+                }
+                Err(_) => {
+                    if log_enabled!(Level::Debug) {
+                        debug!("format tag {} not found", format_name);
+                    }
+                    make_null(ctx)
+                }
+            },
+            TagType::Flag => throw_error(ctx, exception, "unsupported Flag FORMAT type"),
+        }
+    });
+
+    match res {
+        Ok(v) => v,
+        Err(e) => throw_error(ctx, exception, &e.message),
+    }
+}
+
+unsafe extern "C" fn variant_sample(
+    ctx: JSContextRef,
+    _function: JSObjectRef,
+    this_object: JSObjectRef,
+    argument_count: usize,
+    arguments: *const JSValueRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, header_map)) = get_variant(ctx, this_object, exception) else {
+        return make_undefined(ctx);
+    };
+    if argument_count < 1 {
+        return throw_error(ctx, exception, "variant.sample requires a sample name");
+    }
+    let sample_id = match with_value_utf8(ctx, *arguments, |sample_name| {
+        record
+            .header()
+            .sample_id(sample_name.as_bytes())
+            .ok_or_else(|| format!("sample '{}' not found in VCF", sample_name))
+    }) {
+        Ok(Ok(id)) => id,
+        Ok(Err(msg)) => return throw_error(ctx, exception, &msg),
+        Err(e) => return throw_error(ctx, exception, &e.message),
+    };
+
+    header_map.ensure_format_fields(record);
+    let fields_borrow = header_map.format_fields.borrow();
+    let fields = fields_borrow.as_ref().unwrap();
+
+    let sample_obj = make_empty_object(ctx);
+    for field in fields {
+        let fmt = record.format(field.tag.as_bytes());
+        match (field.typ, field.is_gt) {
+            (TagType::Integer, _) | (TagType::String, true) => match fmt.integer() {
+                Err(Error::BcfMissingTag { .. }) => continue,
+                Err(e) => {
+                    error!("format tag '{}' error: {:?}", field.tag, e);
+                    continue;
+                }
+                Ok(v) => {
+                    if field.is_gt {
+                        if !populate_sample_gt(ctx, header_map, sample_obj, v[sample_id], exception)
+                        {
+                            return make_undefined(ctx);
+                        }
+                    } else {
+                        let val = handle_format_integer(
+                            ctx,
+                            &v,
+                            &field.num,
+                            sample_id,
+                            field.is_gt,
+                            exception,
+                        );
+                        if let Err(e) =
+                            set_property_raw(ctx, sample_obj, field.js_key.as_raw(), val)
+                        {
+                            return throw_error(ctx, exception, &e.message);
+                        }
+                    }
+                }
+            },
+            (TagType::Float, _) => match fmt.float() {
+                Err(Error::BcfMissingTag { .. }) => continue,
+                Err(e) => {
+                    error!("format tag '{}' error: {:?}", field.tag, e);
+                    continue;
+                }
+                Ok(v) => {
+                    let val = handle_format_float(ctx, &v, &field.num, sample_id, exception);
+                    if let Err(e) = set_property_raw(ctx, sample_obj, field.js_key.as_raw(), val) {
+                        return throw_error(ctx, exception, &e.message);
+                    }
+                }
+            },
+            (TagType::String, _) => match fmt.string() {
+                Err(Error::BcfMissingTag { .. }) => continue,
+                Err(e) => {
+                    error!("format tag '{}' error: {:?}", field.tag, e);
+                    continue;
+                }
+                Ok(v) => {
+                    let val = handle_format_string(ctx, &v, &field.num, sample_id, &field.tag);
+                    if let Err(e) = set_property_raw(ctx, sample_obj, field.js_key.as_raw(), val) {
+                        return throw_error(ctx, exception, &e.message);
+                    }
+                }
+            },
+            _ => continue,
+        }
+    }
+    sample_obj as JSValueRef
+}
+
+/// Parse optional `fields` argument to `variant.samples([fields])`.
+/// Accepts either `["DP", "GQ"]` or `{ DP: true, GQ: true }`.
+unsafe fn parse_requested_fields(
+    ctx: JSContextRef,
+    val: JSValueRef,
+) -> jsc::JsResult<Option<Vec<String>>> {
+    if sys::JSValueIsUndefined(ctx, val) || sys::JSValueIsNull(ctx, val) {
+        return Ok(None);
+    }
+    if sys::JSValueIsArray(ctx, val) {
+        return Ok(Some(value_to_string_vec(ctx, val)?));
+    }
+    if sys::JSValueIsObject(ctx, val) {
+        let mut exc: JSValueRef = ptr::null();
+        let obj = sys::JSValueToObject(ctx, val, &mut exc);
+        if !exc.is_null() || obj.is_null() {
+            return Err(jsc::JsError::new(jsc::format_exception(ctx, exc)));
+        }
+        let names = sys::JSObjectCopyPropertyNames(ctx, obj);
+        let count = sys::JSPropertyNameArrayGetCount(names);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let key_ref = sys::JSPropertyNameArrayGetNameAtIndex(names, i);
+            let mut exc: JSValueRef = ptr::null();
+            let prop_val = sys::JSObjectGetProperty(ctx, obj, key_ref, &mut exc);
+            if !exc.is_null() {
+                sys::JSPropertyNameArrayRelease(names);
+                return Err(jsc::JsError::new(jsc::format_exception(ctx, exc)));
+            }
+            if value_to_bool(ctx, prop_val) {
+                out.push(js_string_to_rust(key_ref));
+            }
+        }
+        sys::JSPropertyNameArrayRelease(names);
+        return Ok(Some(out));
+    }
+    Err(jsc::JsError::new(
+        "variant.samples(fields) expects an array of field names or an object",
+    ))
+}
+
+unsafe extern "C" fn variant_samples(
+    ctx: JSContextRef,
+    _function: JSObjectRef,
+    this_object: JSObjectRef,
+    argument_count: usize,
+    arguments: *const JSValueRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, header_map)) = get_variant(ctx, this_object, exception) else {
+        return make_undefined(ctx);
+    };
+    let requested = if argument_count >= 1 {
+        match parse_requested_fields(ctx, *arguments) {
+            Ok(f) => f,
+            Err(e) => return throw_error(ctx, exception, &e.message),
+        }
+    } else {
+        None
+    };
+
+    header_map.ensure_sample_names(record);
+    header_map.ensure_format_fields(record);
+
+    let sample_names_borrow = header_map.sample_names.borrow();
+    let sample_names = sample_names_borrow.as_ref().unwrap();
+    let fields_borrow = header_map.format_fields.borrow();
+    let fields = fields_borrow.as_ref().unwrap();
+
+    let samples_obj = make_empty_object(ctx);
+    let mut sample_objs = Vec::with_capacity(sample_names.len());
+    for js_name in sample_names {
+        let sobj = make_empty_object(ctx);
+        if let Err(e) = set_property_raw(ctx, samples_obj, js_name.as_raw(), sobj as JSValueRef) {
+            return throw_error(ctx, exception, &e.message);
+        }
+        sample_objs.push(sobj);
+    }
+
+    for field in fields {
+        if !field.is_gt {
+            if let Some(ref req) = requested {
+                if !req.iter().any(|r| r == &field.tag) {
+                    continue;
+                }
+            }
+        }
+
+        let fmt = record.format(field.tag.as_bytes());
+        match (field.typ, field.is_gt) {
+            (TagType::Integer, _) | (TagType::String, true) => match fmt.integer() {
+                Err(Error::BcfMissingTag { .. }) => continue,
+                Err(e) => {
+                    error!("format tag '{}' error: {:?}", field.tag, e);
+                    continue;
+                }
+                Ok(v) => {
+                    if field.is_gt {
+                        for (sample_id, &sobj) in sample_objs.iter().enumerate() {
+                            if !populate_sample_gt(ctx, header_map, sobj, v[sample_id], exception) {
+                                return make_undefined(ctx);
+                            }
+                        }
+                    } else {
+                        for (sample_id, &sobj) in sample_objs.iter().enumerate() {
+                            let val = handle_format_integer(
+                                ctx, &v, &field.num, sample_id, false, exception,
+                            );
+                            if let Err(e) = set_property_raw(ctx, sobj, field.js_key.as_raw(), val)
+                            {
+                                return throw_error(ctx, exception, &e.message);
+                            }
+                        }
+                    }
+                }
+            },
+            (TagType::Float, _) => match fmt.float() {
+                Err(Error::BcfMissingTag { .. }) => continue,
+                Err(e) => {
+                    error!("format tag '{}' error: {:?}", field.tag, e);
+                    continue;
+                }
+                Ok(v) => {
+                    for (sample_id, &sobj) in sample_objs.iter().enumerate() {
+                        let val = handle_format_float(ctx, &v, &field.num, sample_id, exception);
+                        if let Err(e) = set_property_raw(ctx, sobj, field.js_key.as_raw(), val) {
+                            return throw_error(ctx, exception, &e.message);
+                        }
+                    }
+                }
+            },
+            (TagType::String, _) => match fmt.string() {
+                Err(Error::BcfMissingTag { .. }) => continue,
+                Err(e) => {
+                    error!("format tag '{}' error: {:?}", field.tag, e);
+                    continue;
+                }
+                Ok(v) => {
+                    for (sample_id, &sobj) in sample_objs.iter().enumerate() {
+                        let val = handle_format_string(ctx, &v, &field.num, sample_id, &field.tag);
+                        if let Err(e) = set_property_raw(ctx, sobj, field.js_key.as_raw(), val) {
+                            return throw_error(ctx, exception, &e.message);
+                        }
+                    }
+                }
+            },
+            _ => continue,
+        }
+    }
+
+    samples_obj as JSValueRef
+}
+
+unsafe extern "C" fn variant_to_string(
+    ctx: JSContextRef,
+    _function: JSObjectRef,
+    this_object: JSObjectRef,
+    _argument_count: usize,
+    _arguments: *const JSValueRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, _)) = get_variant(ctx, this_object, exception) else {
+        return make_undefined(ctx);
+    };
+    make_string(ctx, &format_record_to_string(record))
+}
+
+unsafe extern "C" fn variant_convert_to_type(
+    ctx: JSContextRef,
+    object: JSObjectRef,
+    js_type: JSType,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    if js_type == JSType::String {
+        let Some((record, _)) = get_variant(ctx, object, exception) else {
+            return make_undefined(ctx);
+        };
+        return make_string(ctx, &format_record_to_string(record));
+    }
+    ptr::null()
+}
+
+static VARIANT_STATIC_VALUES: &[JSStaticValue] = &[
+    JSStaticValue {
+        name: c"chrom".as_ptr(),
+        get_property: Some(variant_get_chrom),
+        set_property: None,
+        attributes: kJSPropertyAttributeReadOnly,
+    },
+    JSStaticValue {
+        name: c"qual".as_ptr(),
+        get_property: Some(variant_get_qual),
+        set_property: Some(variant_set_qual),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticValue {
+        name: c"start".as_ptr(),
+        get_property: Some(variant_get_pos),
+        set_property: None,
+        attributes: kJSPropertyAttributeReadOnly,
+    },
+    JSStaticValue {
+        name: c"stop".as_ptr(),
+        get_property: Some(variant_get_stop),
+        set_property: None,
+        attributes: kJSPropertyAttributeReadOnly,
+    },
+    JSStaticValue {
+        name: c"pos".as_ptr(),
+        get_property: Some(variant_get_pos),
+        set_property: Some(variant_set_pos),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticValue {
+        name: c"id".as_ptr(),
+        get_property: Some(variant_get_id),
+        set_property: Some(variant_set_id),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticValue {
+        name: c"REF".as_ptr(),
+        get_property: Some(variant_get_ref),
+        set_property: Some(variant_set_ref),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticValue {
+        name: c"ALT".as_ptr(),
+        get_property: Some(variant_get_alt),
+        set_property: Some(variant_set_alt),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticValue {
+        name: c"FILTER".as_ptr(),
+        get_property: Some(variant_get_filter),
+        set_property: Some(variant_set_filter),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticValue {
+        name: c"filters".as_ptr(),
+        get_property: Some(variant_get_filters),
+        set_property: Some(variant_set_filters),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticValue {
+        name: c"genotypes".as_ptr(),
+        get_property: Some(variant_get_genotypes),
+        set_property: None,
+        attributes: kJSPropertyAttributeReadOnly,
+    },
+    JSStaticValue::EMPTY,
+];
+
+static VARIANT_STATIC_FUNCTIONS: &[JSStaticFunction] = &[
+    JSStaticFunction {
+        name: c"info".as_ptr(),
+        call_as_function: Some(variant_info),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticFunction {
+        name: c"format".as_ptr(),
+        call_as_function: Some(variant_format),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticFunction {
+        name: c"sample".as_ptr(),
+        call_as_function: Some(variant_sample),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticFunction {
+        name: c"samples".as_ptr(),
+        call_as_function: Some(variant_samples),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticFunction {
+        name: c"toString".as_ptr(),
+        call_as_function: Some(variant_to_string),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticFunction::EMPTY,
+];
+
+static VARIANT_CLASS: LazyClass = LazyClass::new(|| JSClassDefinition {
+    class_name: c"Variant".as_ptr(),
+    static_values: VARIANT_STATIC_VALUES.as_ptr(),
+    static_functions: VARIANT_STATIC_FUNCTIONS.as_ptr(),
+    convert_to_type: Some(variant_convert_to_type),
+    ..Default::default()
+});
+
+pub(crate) fn create_variant_class() -> JsClass {
+    unsafe { JsClass::retained(VARIANT_CLASS.get()) }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use mlua::Lua;
+    use crate::engine::Engine;
+    use rust_htslib::bcf;
 
-    fn setup() -> (Lua, Variant) {
-        let lua = Lua::new();
-        register_variant(&lua).expect("error registering variant");
-
+    fn setup() -> (Engine, bcf::Record, String) {
         let mut header = bcf::Header::new();
         header.push_record(r#"##contig=<ID=chr1,length=10000>"#.as_bytes());
         header.push_record(
             r#"##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">"#.as_bytes(),
         );
-        // Add Format fields for testing
         header.push_record(
             r#"##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Read Depth">"#.as_bytes(),
         );
@@ -785,18 +1535,17 @@ mod tests {
         header.push_record(
             r#"##FORMAT=<ID=HQ,Number=2,Type=Integer,Description="Haplotype Quality">"#.as_bytes(),
         );
-        header.push_record(
-            r#"##FORMAT=<ID=SQ,Number=1,Type=String,Description="String Quality">"#.as_bytes(),
-        );
         header.push_record(r#"##FILTER=<ID=PASS,Description="All filters passed">"#.as_bytes());
         header.push_record(
             r#"##INFO=<ID=DP,Number=1,Type=Integer,Description="Total Depth">"#.as_bytes(),
         );
         header.push_sample("NA12878".as_bytes());
         header.push_sample("NA12879".as_bytes());
-        let vcf = bcf::Writer::from_path("_test.vcf", &header, true, bcf::Format::Vcf).unwrap();
+
+        let tmp_path = "_test_variant.vcf".to_string();
+        let vcf = bcf::Writer::from_path(&tmp_path, &header, true, bcf::Format::Vcf).unwrap();
         let mut record = vcf.empty_record();
-        let _ = record.set_rid(Some(vcf.header().name2rid(b"chr1").unwrap()));
+        record.set_rid(Some(vcf.header().name2rid(b"chr1").unwrap()));
         record.set_pos(6);
         record.set_alleles(&[b"A", b"AT"]).unwrap();
         record.set_id(b"rs1234").unwrap();
@@ -809,143 +1558,86 @@ mod tests {
             bcf::record::GenotypeAllele::Unphased(1),
         ];
         record.push_genotypes(alleles).unwrap();
-
-        // Push sample-specific format data.
         record.push_format_integer(b"DP", &[11, 12]).unwrap();
         record.push_format_float(b"GQ", &[40.0, 50.0]).unwrap();
         record
             .push_format_integer(b"HQ", &[10, 20, 30, 40])
-            .unwrap(); // 2 values per sample
-                       //record.push_format_string(b"SQ", &[b"abc", b"def"]).unwrap();
+            .unwrap();
 
-        (lua, Variant::new(record, HeaderMap::new()))
+        let engine = Engine::builder(vcf.header()).build().unwrap();
+        (engine, record, tmp_path)
     }
 
     #[test]
-    fn test_lua_expressions() {
-        let (lua, mut record) = setup();
-        let globals = lua.globals();
+    fn test_js_variant_expressions() {
+        let (mut engine, mut record, tmp_path) = setup();
 
         let expressions = vec![
-            (r#"return variant.id"#, "rs1234"),
+            (r#"variant.id"#, "rs1234"),
             (r#"variant.id = 'rsabc'; return variant.id"#, "rsabc"),
-            (r#"return variant.REF"#, "A"),
+            (r#"variant.REF"#, "A"),
             (r#"variant.REF = 'T'; return variant.REF"#, "T"),
-            (r#"variant.ALT = {'A', 'G'}; return variant.REF"#, "T"),
-            (r#"return variant.ALT[1]"#, "A"),
-            (r#"return variant.ALT[2]"#, "G"),
-            (r#"return variant.FILTER"#, "PASS"),
-            // NOTE that we can get an integer, with 10, but we're testing
-            // all strings here and verifying that the auto conversion works.
-            (r#"return variant:info("DP")"#, "10"),
-            // sample is 0|1 and indexing is 1-based
-            (r#"s=variant:sample('NA12878'); return s.GT[1]"#, "0"),
-            (r#"s=variant:sample('NA12878'); return s.GT[2]"#, "1"),
-            // 2nd allele is phased to the first.
+            (r#"variant.ALT = ['A', 'G']; return variant.REF"#, "T"),
+            (r#"variant.ALT[0]"#, "A"),
+            (r#"variant.ALT[1]"#, "G"),
+            (r#"variant.FILTER"#, "PASS"),
+            (r#"variant.info("DP")"#, "10"),
+            // 0-based indexing in JS!
+            (r#"variant.sample('NA12878').GT[0]"#, "0"),
+            (r#"variant.sample('NA12878').GT[1]"#, "1"),
+            (r#"String(variant.sample('NA12878').phase[1])"#, "true"),
+            (r#"variant.sample('NA12878').DP"#, "11"),
+            (r#"variant.sample('NA12879').DP"#, "12"),
+            (r#"variant.sample('NA12878').GQ"#, "40"),
+            (r#"variant.sample('NA12879').GQ"#, "50"),
+            (r#"variant.sample('NA12878').HQ[0]"#, "10"),
+            (r#"variant.sample('NA12878').HQ[1]"#, "20"),
+            (r#"variant.sample('NA12879').HQ[0]"#, "30"),
+            (r#"variant.sample('NA12879').HQ[1]"#, "40"),
+            // samples()
+            (r#"variant.samples().NA12878.GT[0]"#, "0"),
+            (r#"variant.samples().NA12878.GT[1]"#, "1"),
+            (r#"variant.samples().NA12879.GT[0]"#, "1"),
+            (r#"variant.samples().NA12879.GT[1]"#, "1"),
+            (r#"String(variant.samples().NA12878.phase[1])"#, "true"),
+            (r#"variant.samples().NA12878.DP"#, "11"),
+            (r#"variant.samples().NA12879.DP"#, "12"),
+            (r#"variant.samples().NA12878.GQ"#, "40"),
+            (r#"variant.samples().NA12879.GQ"#, "50"),
+            (r#"variant.samples().NA12878.HQ[0]"#, "10"),
+            (r#"variant.samples().NA12878.HQ[1]"#, "20"),
+            // samples() with array field filtering
+            (r#"variant.samples(["DP"]).NA12878.DP"#, "11"),
+            (r#"variant.samples(["DP"]).NA12879.DP"#, "12"),
+            (r#"variant.samples(["DP"]).NA12878.GT[0]"#, "0"),
+            (r#"variant.samples(["DP"]).NA12878.GT[1]"#, "1"),
+            (r#"String(variant.samples(["DP"]).NA12878.GQ)"#, "undefined"),
+            (r#"String(variant.samples(["DP"]).NA12878.HQ)"#, "undefined"),
+            (r#"variant.samples(["DP", "GQ"]).NA12878.GQ"#, "40"),
+            (r#"variant.samples(["DP", "GQ"]).NA12879.GQ"#, "50"),
             (
-                r#"s=variant:sample('NA12878'); return tostring(s.phase[2])"#,
+                r#"String(variant.samples(["DP"]).NA12878.phase[1])"#,
                 "true",
             ),
-            // Add more expressions and expected results here...
-            // Test Integer Format Field
-            (r#"s=variant:sample('NA12878'); return s.DP"#, "11"),
-            (r#"s=variant:sample('NA12879'); return s.DP"#, "12"),
-            // Test Float Format Field
+            (r#"variant.samples(["DP"]).NA12878.alts"#, "1"),
+            // samples() with object field filtering (backwards-friendly)
+            (r#"variant.samples({DP: true}).NA12878.DP"#, "11"),
             (
-                r#"s=variant:sample('NA12878'); return s.GQ"#,
-                "40", // Lua converts to string
-            ),
-            (r#"s=variant:sample('NA12879'); return s.GQ"#, "50"),
-            // Test String Format Field
-            //(r#"s=variant:sample('NA12878'); return s.SQ"#, "abc"),
-            //(r#"s=variant:sample('NA12879'); return s.SQ"#, "def"),
-            // Test multi-value Integer Format Field
-            (r#"s=variant:sample('NA12878'); return s.HQ[1]"#, "10"),
-            (r#"s=variant:sample('NA12878'); return s.HQ[2]"#, "20"),
-            (r#"s=variant:sample('NA12879'); return s.HQ[1]"#, "30"),
-            (r#"s=variant:sample('NA12879'); return s.HQ[2]"#, "40"),
-            // Test samples() method
-            (r#"s=variant:samples(); return s.NA12878.GT[1]"#, "0"),
-            (r#"s=variant:samples(); return s.NA12878.GT[2]"#, "1"),
-            (r#"s=variant:samples(); return s.NA12879.GT[1]"#, "1"),
-            (r#"s=variant:samples(); return s.NA12879.GT[2]"#, "1"),
-            (
-                r#"s=variant:samples(); return tostring(s.NA12878.phase[2])"#,
-                "true",
-            ),
-            (r#"s=variant:samples(); return s.NA12878.DP"#, "11"),
-            (r#"s=variant:samples(); return s.NA12879.DP"#, "12"),
-            (r#"s=variant:samples(); return s.NA12878.GQ"#, "40"),
-            (r#"s=variant:samples(); return s.NA12879.GQ"#, "50"),
-            (r#"s=variant:samples(); return s.NA12878.HQ[1]"#, "10"),
-            (r#"s=variant:samples(); return s.NA12878.HQ[2]"#, "20"),
-            (r#"s=variant:samples(); return s.NA12879.HQ[1]"#, "30"),
-            (r#"s=variant:samples(); return s.NA12879.HQ[2]"#, "40"),
-            // Test samples() method with field filtering
-            (r#"s=variant:samples({DP=true}); return s.NA12878.DP"#, "11"),
-            (r#"s=variant:samples({DP=true}); return s.NA12879.DP"#, "12"),
-            // Test that GT is always included even when not specified
-            (
-                r#"s=variant:samples({DP=true}); return s.NA12878.GT[1]"#,
-                "0",
-            ),
-            (
-                r#"s=variant:samples({DP=true}); return s.NA12878.GT[2]"#,
-                "1",
-            ),
-            // Test that non-requested fields are not included
-            (
-                r#"s=variant:samples({DP=true}); return tostring(s.NA12878.GQ)"#,
-                "nil",
-            ),
-            (
-                r#"s=variant:samples({DP=true}); return tostring(s.NA12878.HQ)"#,
-                "nil",
-            ),
-            // Test multiple requested fields
-            (
-                r#"s=variant:samples({DP=true,GQ=true}); return s.NA12878.GQ"#,
-                "40",
-            ),
-            (
-                r#"s=variant:samples({DP=true,GQ=true}); return s.NA12879.GQ"#,
-                "50",
-            ),
-            // Test that phase and alts are included with GT
-            (
-                r#"s=variant:samples({DP=true}); return tostring(s.NA12878.phase[2])"#,
-                "true",
-            ),
-            (
-                r#"s=variant:samples({DP=true}); return s.NA12878.alts"#,
-                "1",
+                r#"String(variant.samples({DP: true}).NA12878.GQ)"#,
+                "undefined",
             ),
         ];
 
-        lua.scope(|scope| {
-            let ud = scope.create_any_userdata_ref_mut(&mut record).unwrap();
-            globals.raw_set("variant", ud).unwrap();
+        for (expression, expected) in expressions {
+            let compiled = engine
+                .compile(expression)
+                .unwrap_or_else(|e| panic!("failed to compile '{}': {}", expression, e));
+            let result = engine
+                .eval_string(&compiled, &mut record)
+                .unwrap_or_else(|e| panic!("failed to eval '{}': {}", expression, e));
+            assert_eq!(result, expected, "expression: {}", expression);
+        }
 
-            for (expression, expected_result) in expressions {
-                let exp = lua
-                    .load(expression)
-                    .set_name(expression)
-                    .into_function()
-                    .unwrap();
-                let result: String = exp
-                    .call(())
-                    .expect(&format!("error calling expression: {}", expression));
-
-                if result != expected_result {
-                    eprintln!(
-                        "expression '{}' returned '{}', expected '{}'",
-                        expression, result, expected_result
-                    );
-                    assert_eq!(result, expected_result);
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
+        let _ = std::fs::remove_file(tmp_path);
     }
 }

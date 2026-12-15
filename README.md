@@ -5,107 +5,59 @@
 
 [![Rust](https://github.com/brentp/vcfexpress/actions/workflows/rust.yml/badge.svg)](https://github.com/brentp/vcfexpress/actions/workflows/rust.yml) [![DOI](https://zenodo.org/badge/786874644.svg)](https://doi.org/10.5281/zenodo.14756837)
 
-This is an experiment on how to implement user-expressions
-that can filter (and modify) a VCF and specify an output template.
-It uses lua as the expression language. It is [fast](https://brentp.github.io/vcfexpress/speed.html)
-Because of the speed and flexibility, we can, for example implement
-[CSQ parsing](https://github.com/brentp/vcfexpress/blob/main/scripts/csq.lua) in lua,
-just as a user could. The resulting functionality is as [fast or faster](https://brentp.github.io/vcfexpress/speed.html) than other tools
-that have this built in.
+`vcfexpress` is a Rust library and CLI tool for evaluating user-defined **JavaScript** expressions (powered by **JavaScriptCore**) to filter, modify, and format VCF/BCF files.
 
-For the optional output template, it uses [luau string templates](https://luau-lang.org/syntax#string-interpolation)
-where luau is lua with some extensions and very good speed.
+- **Drop-in Rust library**: Use `Engine` and `EngineBuilder` to evaluate JS expressions directly on your own `rust_htslib::bcf::Record` stream.
+- **CLI**: Filter VCF/BCF files, set INFO fields, run prelude scripts, and output custom text formats with JavaScript template literals.
+- **Fast native builds**: Uses a thin, zero-dependency `jsc` sub-crate linking the system `JavaScriptCore` framework on macOS and `libjavascriptcoregtk-4.1` on Linux (no GTK/WebKit GUI dependencies).
 
-# Installation
+See [js-api.md](js-api.md) for the full JavaScript and Rust library API reference.
 
-+ For rust users: `cargo install vcfexpress`
-+ Otherwise see [Releases](https://github.com/brentp/vcfexpress/releases) for a static linux binary
+# Rust Library Usage
 
-# Examples
+```rust
+use rust_htslib::bcf::{self, Read};
+use vcfexpress::{Engine, EvalOutput};
 
-Further examples are collected [here](examples/README.md) and we encourage users to suggest
-helpful examples or snippets.
+let mut reader = bcf::Reader::from_path("input.vcf")?;
+let mut engine = Engine::builder(reader.header())
+    .prelude_code("function hiQual(v) { return v.qual > 30; }")
+    .filter("hiQual(variant) && variant.info('DP') > 10")
+    .template("${variant.chrom}:${variant.pos}")
+    .build()?;
 
-<details>
-<summary>Short functionality examples</summary>
-
----
-extract a single variant and output a bed of the variant:
-
-```
-vcfexpress filter -e "return variant.id == 'rs2124717267'" \
-    --template '{variant.chrom}\t{variant.start}\t{variant.stop}' -o var.bed $vcf
+for record in reader.records() {
+    let mut record = record?;
+    if let EvalOutput::Template(line) = engine.eval(&mut record)? {
+        println!("{}", line);
+    }
+}
 ```
 
----
-filter based on INFO and write bcf:
+# CLI Examples
 
-```
-vcfexpress filter -e "return variant:info('AN') > 3000" \
-   -o high_an.bcf $input_vcf
-```
+```bash
+# Extract a single variant and output BED
+vcfexpress filter -e "variant.id === 'rs2124717267'" \
+    --template '${variant.chrom}\t${variant.start}\t${variant.stop}' -o var.bed input.vcf
 
----
-check the sample fields to get variants where `all` samples have high DP.
-`all` is defined by `vcfexpress` (`any`, `filter` are also available).
-Users can load their own functions with `-p $lua_file`.
+# Filter based on INFO and write BCF
+vcfexpress filter -e "variant.info('AN') > 3000" -o high_an.bcf input.vcf
 
-```
+# Check that all samples have DP > 10
+vcfexpress filter -e 'all(dp => dp > 10, variant.format("DP"))' -o all-high-dp.bcf input.vcf
+
+# Inspect a single sample's FORMAT fields
 vcfexpress filter \
-   -e 'return all(function (dp)  return dp > 10 end, variant:format("DP"))' \
-   -o all-high-dp.bcf $input_vcf
+    -e 'const s = variant.sample("NA12878"); return s.DP > 10 && s.GQ > 20 && s.GT[0] === 1 && s.GT[1] === 1;' \
+    -o output.bcf input.vcf
+
+# Add a new INFO field in a prelude and populate it
+# prelude.js:
+#   header.add_info({ID: "af_copy", Number: "1", Description: "copy of AF[0]", Type: "Float"});
+vcfexpress filter -p prelude.js -e 'variant.format("AD")[0][1] > 0' \
+    -s 'af_copy=variant.info("AF", 0)' input.vcf > output.vcf
 ```
-
----
-
-Extract variants that are HIGH impact according to the `CSQ` field. This uses
-user-defind code to parse the CSQ field in scripts/csq.lua.
-
-```
-vcfexpress filter \
-   -e 'csqs = CSQS.new(variant:info("ANN"), desc); return csqs:any(function(c) return c["Annotation_Impact"] == "HIGH" end)' \
-   -o all-high-impact.bcf $input_vcf \
-   -p scripts/csq.lua -p scripts/pre.lua
-```
-
----
-
-get all of the FORMAT fields for a single sample into a lua table.
-find variant that are high-quality hom-alts.
-
-```
-vcfexpress filter \
-   -e 's=variant:sample("NA12878"); return s.DP > 10 and s.GQ > 20 and s.GT[1] == 1 and s.GT[2] == 1' \
-   -o output.bcf \
-   input.vcf
-```
-
----
-
-add a new info field (`af_copy`) and set it.
-
-```
-$ cat pre.lua
-header:add_info({ID="af_copy", Number=1, Description="adding a single field", Type="Float"})
-```
-
-then run with:
-
-```
-vcfexpress filter -p pre.lua -e 'return variant:format("AD")[1][2] > 0' \
-   -s 'af_copy=return variant:info("AF", 0)' \
-   input.vcf > output.vcf
-```
-
-</details>
-
-# speed
-
-see [speed](https://brentp.github.io/vcfexpress/speed.html)
-
-# Lua API
-
-Full documentation of lua attributes and methods is [here](lua-api.md)
 
 ```lua
 variant.chrom -> string

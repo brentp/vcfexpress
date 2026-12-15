@@ -1,0 +1,6 @@
+[package]
+name = "jsc"
+version = "0.1.0"
+edition = "2021"
+description = "Thin Rust bindings to the JavaScriptCore C API"
+license = "MIT"
