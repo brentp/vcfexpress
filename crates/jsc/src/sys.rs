@@ -70,6 +70,27 @@ pub enum JSType {
     Symbol = 6,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JSTypedArrayType {
+    Int8Array = 0,
+    Int16Array = 1,
+    Int32Array = 2,
+    Uint8Array = 3,
+    Uint8ClampedArray = 4,
+    Uint16Array = 5,
+    Uint32Array = 6,
+    Float32Array = 7,
+    Float64Array = 8,
+    ArrayBuffer = 9,
+    None = 10,
+    BigInt64Array = 11,
+    BigUint64Array = 12,
+}
+
+pub type JSTypedArrayBytesDeallocator =
+    Option<unsafe extern "C" fn(bytes: *mut c_void, deallocator_context: *mut c_void)>;
+
 pub type JSObjectInitializeCallback =
     Option<unsafe extern "C" fn(ctx: JSContextRef, object: JSObjectRef)>;
 pub type JSObjectFinalizeCallback = Option<unsafe extern "C" fn(object: JSObjectRef)>;
@@ -395,4 +416,41 @@ extern "C" {
         index: usize,
     ) -> JSStringRef;
     pub fn JSPropertyNameArrayRelease(array: JSPropertyNameArrayRef);
+
+    // Typed Arrays & Array Buffers
+    pub fn JSObjectMakeTypedArrayWithBytesNoCopy(
+        ctx: JSContextRef,
+        array_type: JSTypedArrayType,
+        bytes: *mut c_void,
+        byte_length: usize,
+        bytes_deallocator: JSTypedArrayBytesDeallocator,
+        deallocator_context: *mut c_void,
+        exception: *mut JSValueRef,
+    ) -> JSObjectRef;
+    pub fn JSObjectMakeArrayBufferWithBytesNoCopy(
+        ctx: JSContextRef,
+        bytes: *mut c_void,
+        byte_length: usize,
+        bytes_deallocator: JSTypedArrayBytesDeallocator,
+        deallocator_context: *mut c_void,
+        exception: *mut JSValueRef,
+    ) -> JSObjectRef;
+    pub fn JSObjectMakeTypedArrayWithArrayBufferAndOffset(
+        ctx: JSContextRef,
+        array_type: JSTypedArrayType,
+        buffer: JSObjectRef,
+        byte_offset: usize,
+        length: usize,
+        exception: *mut JSValueRef,
+    ) -> JSObjectRef;
+    pub fn JSObjectGetTypedArrayLength(
+        ctx: JSContextRef,
+        object: JSObjectRef,
+        exception: *mut JSValueRef,
+    ) -> usize;
+    pub fn JSObjectGetTypedArrayBuffer(
+        ctx: JSContextRef,
+        object: JSObjectRef,
+        exception: *mut JSValueRef,
+    ) -> JSObjectRef;
 }

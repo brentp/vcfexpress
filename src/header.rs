@@ -142,7 +142,7 @@ fn format_header_to_string(hv: &HeaderView) -> Result<String, String> {
         m: 0,
         s: ptr::null_mut(),
     };
-    if unsafe { rust_htslib::htslib::bcf_hdr_format(hv.inner, 0, &mut kstr) } != 0 {
+    if unsafe { rust_htslib::htslib::bcf_hdr_format(hv.as_ptr(), 0, &mut kstr) } != 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
     let s = unsafe {
@@ -218,8 +218,8 @@ unsafe extern "C" fn header_set_samples(
     let sample_bytes: Vec<&[u8]> = samples.iter().map(|s| s.as_bytes()).collect();
     match Header::from_template_subset(this, &sample_bytes) {
         Ok(h) => {
-            let header_t = rust_htslib::htslib::bcf_hdr_dup(h.inner);
-            *this = HeaderView::new(header_t);
+            let header_t = rust_htslib::htslib::bcf_hdr_dup(h.inner_ptr());
+            *this = HeaderView::from_ptr(header_t);
             href.cached_samples = None;
             true
         }
@@ -325,7 +325,7 @@ unsafe extern "C" fn header_add_info(
         }
     };
     let c_str = std::ffi::CString::new(line).expect("CString::new failed");
-    let ret = rust_htslib::htslib::bcf_hdr_append(this.inner, c_str.as_ptr());
+    let ret = rust_htslib::htslib::bcf_hdr_append(this.as_ptr(), c_str.as_ptr());
     if ret != 0 {
         return throw_error(
             ctx,
@@ -333,7 +333,7 @@ unsafe extern "C" fn header_add_info(
             &format!("Error adding INFO field for {:?}: {}", tbl, ret),
         );
     }
-    let ret = rust_htslib::htslib::bcf_hdr_sync(this.inner);
+    let ret = rust_htslib::htslib::bcf_hdr_sync(this.as_ptr());
     if ret != 0 {
         log::warn!(
             "Error syncing header after adding INFO field for {:?}: {}",
@@ -374,7 +374,7 @@ unsafe extern "C" fn header_add_filter(
         (Err(e), _) | (_, Err(e)) => return throw_error(ctx, exception, &e),
     };
     let c_str = std::ffi::CString::new(line).expect("CString::new failed");
-    let ret = rust_htslib::htslib::bcf_hdr_append(this.inner, c_str.as_ptr());
+    let ret = rust_htslib::htslib::bcf_hdr_append(this.as_ptr(), c_str.as_ptr());
     if ret != 0 {
         return throw_error(
             ctx,
@@ -382,7 +382,7 @@ unsafe extern "C" fn header_add_filter(
             &format!("Error adding FILTER field for {:?}: {}", tbl, ret),
         );
     }
-    let ret = rust_htslib::htslib::bcf_hdr_sync(this.inner);
+    let ret = rust_htslib::htslib::bcf_hdr_sync(this.as_ptr());
     if ret != 0 {
         log::warn!(
             "Error syncing header after adding FILTER field for {:?}: {}",
@@ -432,7 +432,7 @@ unsafe extern "C" fn header_add_format(
         }
     };
     let c_str = std::ffi::CString::new(line).expect("CString::new failed");
-    let ret = rust_htslib::htslib::bcf_hdr_append(this.inner, c_str.as_ptr());
+    let ret = rust_htslib::htslib::bcf_hdr_append(this.as_ptr(), c_str.as_ptr());
     if ret != 0 {
         return throw_error(
             ctx,
@@ -440,7 +440,7 @@ unsafe extern "C" fn header_add_format(
             &format!("Error adding FORMAT field for {:?}: {}", tbl, ret),
         );
     }
-    let _ = rust_htslib::htslib::bcf_hdr_sync(this.inner);
+    let _ = rust_htslib::htslib::bcf_hdr_sync(this.as_ptr());
     make_undefined(ctx)
 }
 
@@ -548,9 +548,9 @@ mod tests {
         header.push_record(r#"##contig=<ID=chr1,length=10000>"#.as_bytes());
         header.push_sample("Sample1".as_bytes());
         header.push_sample("Sample2".as_bytes());
-        unsafe { rust_htslib::htslib::bcf_hdr_sync(header.inner) };
-        let header_t = unsafe { rust_htslib::htslib::bcf_hdr_dup(header.inner) };
-        let header_view = HeaderView::new(header_t);
+        unsafe { rust_htslib::htslib::bcf_hdr_sync(header.inner_ptr()) };
+        let header_t = unsafe { rust_htslib::htslib::bcf_hdr_dup(header.inner_ptr()) };
+        let header_view = unsafe { HeaderView::from_ptr(header_t) };
 
         (ctx, class, header_view)
     }

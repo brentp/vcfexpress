@@ -4,8 +4,8 @@
 //! For embedding in Rust applications, start with [`Engine`] and [`EngineBuilder`].
 //! For file-to-file or stdin-to-stdout streaming, see [`vcfexpress::VCFExpress`].
 
+pub mod buffers;
 pub mod engine;
-pub mod genotypes;
 pub mod header;
 pub mod prelude;
 pub mod variant;

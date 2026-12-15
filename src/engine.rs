@@ -197,9 +197,9 @@ impl EngineBuilder {
     /// The header is duplicated internally so preludes can safely modify it
     /// (e.g. via `header.add_info(...)`) without mutating the reader's header.
     pub fn new(header: &HeaderView) -> Self {
-        let dup = unsafe { rust_htslib::htslib::bcf_hdr_dup(header.inner) };
+        let dup = unsafe { rust_htslib::htslib::bcf_hdr_dup(header.as_ptr()) };
         Self {
-            header: HeaderView::new(dup),
+            header: unsafe { HeaderView::from_ptr(dup) },
             preludes: Vec::new(),
             filters: Vec::new(),
             set_infos: Vec::new(),
@@ -310,6 +310,7 @@ impl EngineBuilder {
             variant: VariantRef {
                 record: ptr::null_mut(),
                 header_map: ptr::null(),
+                owned: false,
             },
             header: HeaderRef {
                 ptr: ptr::null_mut(),
@@ -318,7 +319,7 @@ impl EngineBuilder {
                 cached_samples: None,
             },
         });
-        let header_map = Box::new(HeaderMap::new());
+        let header_map = Box::new(HeaderMap::new(ctx.as_global_raw())?);
         let mut header_box = Box::new(self.header);
 
         let variant_obj = unsafe {
@@ -457,7 +458,9 @@ impl Translator {
 
     #[inline]
     fn translate(&mut self, record: &mut bcf::Record) {
-        if !std::ptr::eq(record.header().inner, self.writer.header().inner) {
+        if !std::ptr::eq(unsafe { record.header().as_ptr() }, unsafe {
+            self.writer.header().as_ptr()
+        }) {
             self.writer.translate(record);
         }
     }
@@ -500,14 +503,18 @@ impl Drop for Engine {
     }
 }
 
-struct ScopeGuard(*mut EvalState);
+struct ScopeGuard {
+    state: *mut EvalState,
+    header_map: *const HeaderMap,
+}
 
 impl Drop for ScopeGuard {
     #[inline]
     fn drop(&mut self) {
         unsafe {
-            (*self.0).variant.record = ptr::null_mut();
-            (*self.0).header.ptr = ptr::null_mut();
+            (*self.state).variant.record = ptr::null_mut();
+            (*self.state).header.ptr = ptr::null_mut();
+            (*self.header_map).end_record();
         }
     }
 }
@@ -588,10 +595,14 @@ impl Engine {
     #[inline]
     fn bind_record(&mut self, record: &mut bcf::Record) -> ScopeGuard {
         self.translate(record);
+        self._header_map.begin_record(record);
         self.state.variant.record = record as *mut bcf::Record;
         self.state.header.ptr = self.header.as_mut() as *mut HeaderView;
         self.state.header.mutable = false;
-        ScopeGuard(self.state.as_mut() as *mut EvalState)
+        ScopeGuard {
+            state: self.state.as_mut() as *mut EvalState,
+            header_map: self._header_map.as_ref() as *const HeaderMap,
+        }
     }
 
     /// Apply configured `set_info` expressions to `record`.

@@ -1,19 +1,23 @@
 //! JavaScript bindings for `rust_htslib::bcf::Record`.
 
+use crate::buffers::{
+    standalone_genotypes, standalone_numeric_format, standalone_sample, standalone_samples,
+    FormatBuffers,
+};
 use core::ffi::{c_char, c_void};
 use jsc::{
-    js_string_to_rust, kJSPropertyAttributeNone, kJSPropertyAttributeReadOnly, make_array,
-    make_array_from_iter, make_bool, make_empty_object, make_null, make_number, make_string,
-    make_string_from_ref, make_undefined, private_of_class, set_property_raw, sys, throw_error,
-    value_to_bool, value_to_number, value_to_string, value_to_string_vec, with_value_utf8,
-    ArrayBuilder, JSClassDefinition, JSContextRef, JSObjectRef, JSStaticFunction, JSStaticValue,
-    JSStringRef, JSType, JSValueRef, JsClass, JsString, LazyClass,
+    kJSPropertyAttributeNone, kJSPropertyAttributeReadOnly, make_array, make_array_from_iter,
+    make_bool, make_null, make_number, make_string, make_string_from_ref, make_undefined,
+    private_of_class, sys, throw_error, value_to_number, value_to_string, value_to_string_vec,
+    with_value_utf8, JSClassDefinition, JSContextRef, JSGlobalContextRef, JSObjectRef,
+    JSStaticFunction, JSStaticValue, JSStringRef, JSType, JSValueRef, JsClass, JsResult, JsString,
+    LazyClass,
 };
-use log::{debug, error, log_enabled, warn, Level};
+use log::{debug, error, log_enabled, Level};
 use rust_htslib::bcf;
 use rust_htslib::bcf::header::{TagLength, TagType};
-use rust_htslib::bcf::record::{Buffer, BufferBacked, GenotypeAllele};
-use rust_htslib::errors::{Error, Result};
+use rust_htslib::bcf::record::{Buffer, BufferBacked};
+use rust_htslib::errors::Result;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::ptr;
@@ -43,27 +47,15 @@ impl Drop for InfoRawBuffer {
     }
 }
 
-struct CachedFormatField {
-    tag: String,
-    typ: TagType,
-    num: TagLength,
-    is_gt: bool,
-    js_key: JsString,
-}
-
 /// Per-engine cache of header metadata, pre-interned `JsString`s, and reusable htslib buffers.
 pub struct HeaderMap {
     info_types: RefCell<FxHashMap<String, (TagType, TagLength)>>,
     format_types: RefCell<FxHashMap<String, (TagType, TagLength)>>,
-    format_fields: RefCell<Option<Vec<CachedFormatField>>>,
-    sample_names: RefCell<Option<Vec<JsString>>>,
     chrom_cache: RefCell<FxHashMap<u32, JsString>>,
     filter_cache: RefCell<FxHashMap<u32, JsString>>,
     info_buf: RefCell<InfoRawBuffer>,
-    // Pre-interned frequent keys and single-base alleles
-    key_gt: JsString,
-    key_phase: JsString,
-    key_alts: JsString,
+    pub(crate) buffers: RefCell<FormatBuffers>,
+    // Pre-interned single-base alleles
     base_a: JsString,
     base_c: JsString,
     base_g: JsString,
@@ -73,25 +65,31 @@ pub struct HeaderMap {
 }
 
 impl HeaderMap {
-    pub fn new() -> Self {
-        Self {
+    pub fn new(global_ctx: JSGlobalContextRef) -> JsResult<Self> {
+        Ok(Self {
             info_types: RefCell::new(FxHashMap::default()),
             format_types: RefCell::new(FxHashMap::default()),
-            format_fields: RefCell::new(None),
-            sample_names: RefCell::new(None),
             chrom_cache: RefCell::new(FxHashMap::default()),
             filter_cache: RefCell::new(FxHashMap::default()),
             info_buf: RefCell::new(InfoRawBuffer::new()),
-            key_gt: JsString::new("GT"),
-            key_phase: JsString::new("phase"),
-            key_alts: JsString::new("alts"),
+            buffers: RefCell::new(FormatBuffers::new(global_ctx)?),
             base_a: JsString::new("A"),
             base_c: JsString::new("C"),
             base_g: JsString::new("G"),
             base_t: JsString::new("T"),
             base_n: JsString::new("N"),
             base_dot: JsString::new("."),
-        }
+        })
+    }
+
+    #[inline]
+    pub(crate) fn begin_record(&self, record: &bcf::Record) {
+        self.buffers.borrow_mut().begin_record(record);
+    }
+
+    #[inline]
+    pub(crate) fn end_record(&self) {
+        self.buffers.borrow_mut().end_record();
     }
 
     pub fn info_type(&self, record: &bcf::Record, key: &str) -> Result<(TagType, TagLength)> {
@@ -166,55 +164,27 @@ impl HeaderMap {
         val
     }
 
-    fn ensure_format_fields(&self, record: &bcf::Record) {
-        if self.format_fields.borrow().is_some() {
-            return;
-        }
-        let mut fields = Vec::new();
-        for r in record.header().header_records().iter() {
-            if let bcf::header::HeaderRecord::Format { key: _, values } = r {
-                if let Some(tag) = values.get("ID") {
-                    if let Ok((typ, num)) = record.header().format_type(tag.as_bytes()) {
-                        let is_gt = tag == "GT";
-                        let js_key = JsString::new(tag);
-                        fields.push(CachedFormatField {
-                            tag: tag.clone(),
-                            typ,
-                            num,
-                            is_gt,
-                            js_key,
-                        });
-                    }
-                }
-            }
-        }
-        *self.format_fields.borrow_mut() = Some(fields);
-    }
-
-    fn ensure_sample_names(&self, record: &bcf::Record) {
-        if self.sample_names.borrow().is_some() {
-            return;
-        }
-        let names: Vec<JsString> = record
-            .header()
-            .samples()
-            .iter()
-            .map(|s| JsString::new(&String::from_utf8_lossy(s)))
-            .collect();
-        *self.sample_names.borrow_mut() = Some(names);
-    }
 }
 
-impl Default for HeaderMap {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Borrowed pointers stored in the JS `Variant` object's private slot during a single evaluation.
+/// Pointers stored in a JS `Variant` object's private slot.
+///
+/// For the engine's global `variant`, `owned` is `false` and `record` is bound per evaluation.
+/// For objects created by `variant.copy()`, `owned` is `true`, `record` is a `Box::into_raw`
+/// cloned `bcf::Record`, `header_map` is null, and `variant_finalize` frees both on GC.
 pub(crate) struct VariantRef {
     pub(crate) record: *mut bcf::Record,
     pub(crate) header_map: *const HeaderMap,
+    pub(crate) owned: bool,
+}
+
+unsafe extern "C" fn variant_finalize(object: JSObjectRef) {
+    let raw = sys::JSObjectGetPrivate(object) as *mut VariantRef;
+    if !raw.is_null() && (*raw).owned {
+        if !(*raw).record.is_null() {
+            drop(Box::from_raw((*raw).record));
+        }
+        drop(Box::from_raw(raw));
+    }
 }
 
 #[inline]
@@ -222,7 +192,7 @@ unsafe fn get_variant<'a>(
     ctx: JSContextRef,
     obj: JSObjectRef,
     exception: *mut JSValueRef,
-) -> Option<(&'a bcf::Record, &'a HeaderMap)> {
+) -> Option<(&'a bcf::Record, Option<&'a HeaderMap>)> {
     let Some(raw) = private_of_class::<VariantRef>(ctx, obj, VARIANT_CLASS.get()) else {
         throw_error(
             ctx,
@@ -232,7 +202,7 @@ unsafe fn get_variant<'a>(
         return None;
     };
     let vref = &*raw;
-    if vref.record.is_null() || vref.header_map.is_null() {
+    if vref.record.is_null() || (!vref.owned && vref.header_map.is_null()) {
         throw_error(
             ctx,
             exception,
@@ -240,7 +210,12 @@ unsafe fn get_variant<'a>(
         );
         return None;
     }
-    Some((&*vref.record, &*vref.header_map))
+    let hm = if vref.header_map.is_null() {
+        None
+    } else {
+        Some(&*vref.header_map)
+    };
+    Some((&*vref.record, hm))
 }
 
 #[inline]
@@ -276,7 +251,7 @@ fn format_record_to_string(record: &bcf::Record) -> String {
         s: ptr::null_mut(),
     };
     let h = record.header();
-    unsafe { rust_htslib::htslib::vcf_format(h.inner, record.inner(), &mut kstr) };
+    unsafe { rust_htslib::htslib::vcf_format(h.as_ptr(), record.inner(), &mut kstr) };
     unsafe {
         if kstr.s.is_null() || kstr.l == 0 {
             if !kstr.s.is_null() {
@@ -305,9 +280,15 @@ unsafe extern "C" fn variant_get_chrom(
         return make_undefined(ctx);
     };
     match record.rid() {
-        Some(rid) => match header_map.make_chrom_string(ctx, record, rid) {
-            Ok(v) => v,
-            Err(e) => throw_error(ctx, exception, &e.to_string()),
+        Some(rid) => match header_map {
+            Some(hm) => match hm.make_chrom_string(ctx, record, rid) {
+                Ok(v) => v,
+                Err(e) => throw_error(ctx, exception, &e.to_string()),
+            },
+            None => match record.header().rid2name(rid) {
+                Ok(name) => make_string(ctx, &String::from_utf8_lossy(name)),
+                Err(e) => throw_error(ctx, exception, &e.to_string()),
+            },
         },
         None => make_string(ctx, ""),
     }
@@ -404,7 +385,9 @@ unsafe extern "C" fn variant_get_id(
     };
     let id = record.id();
     if id.as_slice() == b"." {
-        return make_string_from_ref(ctx, header_map.base_dot.as_raw());
+        if let Some(hm) = header_map {
+            return make_string_from_ref(ctx, hm.base_dot.as_raw());
+        }
     }
     make_string(ctx, &String::from_utf8_lossy(&id))
 }
@@ -447,7 +430,10 @@ unsafe extern "C" fn variant_get_ref(
     if alleles.is_empty() {
         return make_string(ctx, "");
     }
-    header_map.make_allele_string(ctx, alleles[0])
+    match header_map {
+        Some(hm) => hm.make_allele_string(ctx, alleles[0]),
+        None => make_string(ctx, &String::from_utf8_lossy(alleles[0])),
+    }
 }
 
 unsafe extern "C" fn variant_set_ref(
@@ -494,29 +480,27 @@ unsafe extern "C" fn variant_get_alt(
     let Some((record, header_map)) = get_variant(ctx, object, exception) else {
         return make_undefined(ctx);
     };
+    let make_allele = |a: &[u8]| match header_map {
+        Some(hm) => hm.make_allele_string(ctx, a),
+        None => make_string(ctx, &String::from_utf8_lossy(a)),
+    };
     let alleles = record.alleles();
     if alleles.len() == 2 {
         // Common biallelic fast path: stack slice of 1 element, zero Vec allocation
-        let elem = [header_map.make_allele_string(ctx, alleles[1])];
+        let elem = [make_allele(alleles[1])];
         return match make_array(ctx, &elem) {
             Ok(arr) => arr as JSValueRef,
             Err(e) => throw_error(ctx, exception, &e.message),
         };
     }
     if alleles.len() <= 1 {
-        let elem = [make_string_from_ref(ctx, header_map.base_dot.as_raw())];
+        let elem = [make_allele(b".")];
         return match make_array(ctx, &elem) {
             Ok(arr) => arr as JSValueRef,
             Err(e) => throw_error(ctx, exception, &e.message),
         };
     }
-    match make_array_from_iter(
-        ctx,
-        alleles
-            .iter()
-            .skip(1)
-            .map(|&a| header_map.make_allele_string(ctx, a)),
-    ) {
+    match make_array_from_iter(ctx, alleles.iter().skip(1).map(|&a| make_allele(a))) {
         Ok(arr) => arr as JSValueRef,
         Err(e) => throw_error(ctx, exception, &e.message),
     }
@@ -570,7 +554,10 @@ unsafe extern "C" fn variant_get_filter(
         return make_undefined(ctx);
     };
     if let Some(id) = record.filters().next() {
-        return header_map.make_filter_string(ctx, record, id);
+        return match header_map {
+            Some(hm) => hm.make_filter_string(ctx, record, id),
+            None => make_string(ctx, &String::from_utf8_lossy(&record.header().id_to_name(id))),
+        };
     }
     make_null(ctx)
 }
@@ -612,9 +599,10 @@ unsafe extern "C" fn variant_get_filters(
     };
     match make_array_from_iter(
         ctx,
-        record
-            .filters()
-            .map(|id| header_map.make_filter_string(ctx, record, id)),
+        record.filters().map(|id| match header_map {
+            Some(hm) => hm.make_filter_string(ctx, record, id),
+            None => make_string(ctx, &String::from_utf8_lossy(&record.header().id_to_name(id))),
+        }),
     ) {
         Ok(arr) => arr as JSValueRef,
         Err(e) => throw_error(ctx, exception, &e.message),
@@ -664,10 +652,13 @@ unsafe extern "C" fn variant_get_genotypes(
     _property_name: JSStringRef,
     exception: *mut JSValueRef,
 ) -> JSValueRef {
-    let Some((record, _)) = get_variant(ctx, object, exception) else {
+    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
         return make_undefined(ctx);
     };
-    crate::genotypes::make_genotypes_object(ctx, record, exception)
+    match header_map {
+        Some(hm) => FormatBuffers::get_genotypes(&hm.buffers, ctx, record, exception),
+        None => standalone_genotypes(ctx, record, exception),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -701,164 +692,6 @@ unsafe fn handle_string_info(
         },
         None => make_null(ctx),
     }
-}
-
-unsafe fn handle_format_integer(
-    ctx: JSContextRef,
-    v: &BufferBacked<'_, Vec<&[i32]>, Buffer>,
-    num: &TagLength,
-    sample_id: usize,
-    is_gt: bool,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    match num {
-        TagLength::Fixed(1) if !is_gt => make_number(ctx, v[sample_id][0] as f64),
-        _ => {
-            let elems: Vec<JSValueRef> = v[sample_id]
-                .iter()
-                .map(|&val| make_number(ctx, val as f64))
-                .collect();
-            match make_array(ctx, &elems) {
-                Ok(arr) => arr as JSValueRef,
-                Err(e) => throw_error(ctx, exception, &e.message),
-            }
-        }
-    }
-}
-
-unsafe fn handle_format_float(
-    ctx: JSContextRef,
-    v: &BufferBacked<'_, Vec<&[f32]>, Buffer>,
-    num: &TagLength,
-    sample_id: usize,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    match num {
-        TagLength::Fixed(1) => make_number(ctx, f64::from(v[sample_id][0])),
-        _ => {
-            let elems: Vec<JSValueRef> = v[sample_id]
-                .iter()
-                .map(|&val| make_number(ctx, f64::from(val)))
-                .collect();
-            match make_array(ctx, &elems) {
-                Ok(arr) => arr as JSValueRef,
-                Err(e) => throw_error(ctx, exception, &e.message),
-            }
-        }
-    }
-}
-
-unsafe fn handle_format_string(
-    ctx: JSContextRef,
-    v: &BufferBacked<'_, Vec<&[u8]>, Buffer>,
-    num: &TagLength,
-    sample_id: usize,
-    tag: &str,
-) -> JSValueRef {
-    match num {
-        TagLength::Fixed(1) => make_string(ctx, &String::from_utf8_lossy(v[sample_id])),
-        _ => {
-            warn!("string format tag {} is not fixed length", tag);
-            make_null(ctx)
-        }
-    }
-}
-
-/// Populate `GT`, `phase`, and `alts` on a JS sample object from raw BCF GT integers.
-unsafe fn populate_sample_gt(
-    ctx: JSContextRef,
-    header_map: &HeaderMap,
-    sample_obj: JSObjectRef,
-    raw_alleles: &[i32],
-    exception: *mut JSValueRef,
-) -> bool {
-    let mut gt_vals = [ptr::null(); 8];
-    let mut phase_vals = [ptr::null(); 8];
-    let mut count = 0usize;
-    let mut gt_heap: Option<Vec<JSValueRef>> = None;
-    let mut phase_heap: Option<Vec<JSValueRef>> = None;
-    let mut alts: i32 = 0;
-
-    for &raw in raw_alleles {
-        if raw == rust_htslib::htslib::bcf_int32_vector_end {
-            break;
-        }
-        let ga = GenotypeAllele::from(raw);
-        let phased = matches!(
-            ga,
-            GenotypeAllele::Phased(_) | GenotypeAllele::PhasedMissing
-        );
-        let pval = make_bool(ctx, phased);
-        let aval = match ga {
-            GenotypeAllele::Phased(i) | GenotypeAllele::Unphased(i) => {
-                if i > 0 {
-                    alts += 1;
-                }
-                make_number(ctx, i as f64)
-            }
-            GenotypeAllele::PhasedMissing | GenotypeAllele::UnphasedMissing => make_null(ctx),
-        };
-        if let (Some(gh), Some(ph)) = (gt_heap.as_mut(), phase_heap.as_mut()) {
-            gh.push(aval);
-            ph.push(pval);
-        } else if count < 8 {
-            gt_vals[count] = aval;
-            phase_vals[count] = pval;
-            count += 1;
-        } else {
-            let mut gh = Vec::with_capacity(raw_alleles.len());
-            gh.extend_from_slice(&gt_vals);
-            gh.push(aval);
-            let mut ph = Vec::with_capacity(raw_alleles.len());
-            ph.extend_from_slice(&phase_vals);
-            ph.push(pval);
-            gt_heap = Some(gh);
-            phase_heap = Some(ph);
-        }
-    }
-
-    let gt_slice = match &gt_heap {
-        Some(v) => v.as_slice(),
-        None => &gt_vals[..count],
-    };
-    let phase_slice = match &phase_heap {
-        Some(v) => v.as_slice(),
-        None => &phase_vals[..count],
-    };
-
-    let gt_arr = match make_array(ctx, gt_slice) {
-        Ok(a) => a as JSValueRef,
-        Err(e) => {
-            throw_error(ctx, exception, &e.message);
-            return false;
-        }
-    };
-    let phase_arr = match make_array(ctx, phase_slice) {
-        Ok(a) => a as JSValueRef,
-        Err(e) => {
-            throw_error(ctx, exception, &e.message);
-            return false;
-        }
-    };
-
-    if let Err(e) = set_property_raw(ctx, sample_obj, header_map.key_gt.as_raw(), gt_arr) {
-        throw_error(ctx, exception, &e.message);
-        return false;
-    }
-    if let Err(e) = set_property_raw(ctx, sample_obj, header_map.key_phase.as_raw(), phase_arr) {
-        throw_error(ctx, exception, &e.message);
-        return false;
-    }
-    if let Err(e) = set_property_raw(
-        ctx,
-        sample_obj,
-        header_map.key_alts.as_raw(),
-        make_number(ctx, alts as f64),
-    ) {
-        throw_error(ctx, exception, &e.message);
-        return false;
-    }
-    true
 }
 
 /// Helper to pass a short tag name as a NUL-terminated `*const c_char` without heap allocation.
@@ -914,7 +747,11 @@ unsafe extern "C" fn variant_info(
     };
 
     let res = with_value_utf8(ctx, args[0], |key| {
-        let (typ, num) = match header_map.info_type(record, key) {
+        let info_type_res = match header_map {
+            Some(hm) => hm.info_type(record, key),
+            None => record.header().info_type(key.as_bytes()),
+        };
+        let (typ, num) = match info_type_res {
             Ok(t) => t,
             Err(e) => {
                 error!("info tag '{}' not found in VCF", key);
@@ -922,12 +759,18 @@ unsafe extern "C" fn variant_info(
             }
         };
 
+        let mut local_buf = InfoRawBuffer::new();
+        let mut hm_buf_guard = header_map.map(|hm| hm.info_buf.borrow_mut());
+        let buf: &mut InfoRawBuffer = match hm_buf_guard.as_deref_mut() {
+            Some(b) => b,
+            None => &mut local_buf,
+        };
+
         match typ {
             TagType::Integer => {
-                let mut buf = header_map.info_buf.borrow_mut();
                 let n = with_c_tag(key, |ctag| {
                     rust_htslib::htslib::bcf_get_info_values(
-                        record.header().inner,
+                        record.header().as_ptr(),
                         record.inner() as *const _ as *mut _,
                         ctag,
                         &mut buf.dst,
@@ -958,10 +801,9 @@ unsafe extern "C" fn variant_info(
                 }
             }
             TagType::Float => {
-                let mut buf = header_map.info_buf.borrow_mut();
                 let n = with_c_tag(key, |ctag| {
                     rust_htslib::htslib::bcf_get_info_values(
-                        record.header().inner,
+                        record.header().as_ptr(),
                         record.inner() as *const _ as *mut _,
                         ctag,
                         &mut buf.dst,
@@ -995,7 +837,7 @@ unsafe extern "C" fn variant_info(
                 let mut ndst: i32 = 0;
                 let n = with_c_tag(key, |ctag| {
                     rust_htslib::htslib::bcf_get_info_values(
-                        record.header().inner,
+                        record.header().as_ptr(),
                         record.inner() as *const _ as *mut _,
                         ctag,
                         ptr::null_mut(),
@@ -1022,25 +864,6 @@ unsafe extern "C" fn variant_info(
     }
 }
 
-/// Build an array with one sub-array of numbers per sample.
-///
-/// Each sub-array goes into a protected [`ArrayBuilder`] as soon as it is made: holding them in a
-/// `Vec` would hide them from the GC while later ones are allocated.
-unsafe fn make_nested_number_array<'a, T: Copy + 'a>(
-    ctx: JSContextRef,
-    rows: impl Iterator<Item = &'a [T]>,
-    conv: impl Fn(T) -> f64,
-) -> jsc::JsResult<JSObjectRef> {
-    let mut out = ArrayBuilder::new(ctx)?;
-    let mut sub: Vec<JSValueRef> = Vec::new();
-    for vals in rows {
-        sub.clear();
-        sub.extend(vals.iter().map(|&x| make_number(ctx, conv(x))));
-        out.push(make_array(ctx, &sub)? as JSValueRef)?;
-    }
-    Ok(out.finish())
-}
-
 unsafe extern "C" fn variant_format(
     ctx: JSContextRef,
     _function: JSObjectRef,
@@ -1056,50 +879,33 @@ unsafe extern "C" fn variant_format(
         return throw_error(ctx, exception, "variant.format requires a field name");
     }
     let res = with_value_utf8(ctx, *arguments, |format_name| {
-        let (typ, num) = match header_map.format_type(record, format_name) {
+        if let Some(hm) = header_map {
+            if let Some(val) = FormatBuffers::get_numeric_format(
+                &hm.buffers,
+                ctx,
+                record,
+                format_name,
+                exception,
+            ) {
+                return val;
+            }
+        }
+        let fmt_type_res = match header_map {
+            Some(hm) => hm.format_type(record, format_name),
+            None => record.header().format_type(format_name.as_bytes()),
+        };
+        let (typ, num) = match fmt_type_res {
             Ok(t) => t,
             Err(e) => return throw_error(ctx, exception, &e.to_string()),
         };
+        if header_map.is_none()
+            && matches!(typ, TagType::Integer | TagType::Float)
+            && format_name != "GT"
+        {
+            return standalone_numeric_format(ctx, record, format_name, typ, num, exception);
+        }
         let fmt = record.format(format_name.as_bytes());
         match typ {
-            TagType::Integer => match fmt.integer() {
-                Ok(v) => {
-                    let arr = if matches!(num, TagLength::Fixed(1)) {
-                        // Numbers are immediates, so a plain Vec is GC-safe here.
-                        let elems: Vec<JSValueRef> = v
-                            .iter()
-                            .map(|vals| make_number(ctx, vals[0] as f64))
-                            .collect();
-                        make_array(ctx, &elems)
-                    } else {
-                        make_nested_number_array(ctx, v.iter().copied(), |x| x as f64)
-                    };
-                    match arr {
-                        Ok(arr) => arr as JSValueRef,
-                        Err(e) => throw_error(ctx, exception, &e.message),
-                    }
-                }
-                Err(e) => throw_error(ctx, exception, &e.to_string()),
-            },
-            TagType::Float => match fmt.float() {
-                Ok(v) => {
-                    let arr = if matches!(num, TagLength::Fixed(1)) {
-                        // Numbers are immediates, so a plain Vec is GC-safe here.
-                        let elems: Vec<JSValueRef> = v
-                            .iter()
-                            .map(|vals| make_number(ctx, f64::from(vals[0])))
-                            .collect();
-                        make_array(ctx, &elems)
-                    } else {
-                        make_nested_number_array(ctx, v.iter().copied(), f64::from)
-                    };
-                    match arr {
-                        Ok(arr) => arr as JSValueRef,
-                        Err(e) => throw_error(ctx, exception, &e.message),
-                    }
-                }
-                Err(e) => throw_error(ctx, exception, &e.to_string()),
-            },
             TagType::String => match fmt.string() {
                 Ok(v) => {
                     match make_array_from_iter(
@@ -1119,6 +925,11 @@ unsafe extern "C" fn variant_format(
                 }
             },
             TagType::Flag => throw_error(ctx, exception, "unsupported Flag FORMAT type"),
+            _ => throw_error(
+                ctx,
+                exception,
+                &format!("format tag '{}' not available", format_name),
+            ),
         }
     });
 
@@ -1142,125 +953,13 @@ unsafe extern "C" fn variant_sample(
     if argument_count < 1 {
         return throw_error(ctx, exception, "variant.sample requires a sample name");
     }
-    let sample_id = match with_value_utf8(ctx, *arguments, |sample_name| {
-        record
-            .header()
-            .sample_id(sample_name.as_bytes())
-            .ok_or_else(|| format!("sample '{}' not found in VCF", sample_name))
+    match with_value_utf8(ctx, *arguments, |sample_name| match header_map {
+        Some(hm) => FormatBuffers::get_sample(&hm.buffers, ctx, record, sample_name, exception),
+        None => standalone_sample(ctx, record, sample_name, exception),
     }) {
-        Ok(Ok(id)) => id,
-        Ok(Err(msg)) => return throw_error(ctx, exception, &msg),
-        Err(e) => return throw_error(ctx, exception, &e.message),
-    };
-
-    header_map.ensure_format_fields(record);
-    let fields_borrow = header_map.format_fields.borrow();
-    let fields = fields_borrow.as_ref().unwrap();
-
-    let sample_obj = make_empty_object(ctx);
-    for field in fields {
-        let fmt = record.format(field.tag.as_bytes());
-        match (field.typ, field.is_gt) {
-            (TagType::Integer, _) | (TagType::String, true) => match fmt.integer() {
-                Err(Error::BcfMissingTag { .. }) => continue,
-                Err(e) => {
-                    error!("format tag '{}' error: {:?}", field.tag, e);
-                    continue;
-                }
-                Ok(v) => {
-                    if field.is_gt {
-                        if !populate_sample_gt(ctx, header_map, sample_obj, v[sample_id], exception)
-                        {
-                            return make_undefined(ctx);
-                        }
-                    } else {
-                        let val = handle_format_integer(
-                            ctx,
-                            &v,
-                            &field.num,
-                            sample_id,
-                            field.is_gt,
-                            exception,
-                        );
-                        if let Err(e) =
-                            set_property_raw(ctx, sample_obj, field.js_key.as_raw(), val)
-                        {
-                            return throw_error(ctx, exception, &e.message);
-                        }
-                    }
-                }
-            },
-            (TagType::Float, _) => match fmt.float() {
-                Err(Error::BcfMissingTag { .. }) => continue,
-                Err(e) => {
-                    error!("format tag '{}' error: {:?}", field.tag, e);
-                    continue;
-                }
-                Ok(v) => {
-                    let val = handle_format_float(ctx, &v, &field.num, sample_id, exception);
-                    if let Err(e) = set_property_raw(ctx, sample_obj, field.js_key.as_raw(), val) {
-                        return throw_error(ctx, exception, &e.message);
-                    }
-                }
-            },
-            (TagType::String, _) => match fmt.string() {
-                Err(Error::BcfMissingTag { .. }) => continue,
-                Err(e) => {
-                    error!("format tag '{}' error: {:?}", field.tag, e);
-                    continue;
-                }
-                Ok(v) => {
-                    let val = handle_format_string(ctx, &v, &field.num, sample_id, &field.tag);
-                    if let Err(e) = set_property_raw(ctx, sample_obj, field.js_key.as_raw(), val) {
-                        return throw_error(ctx, exception, &e.message);
-                    }
-                }
-            },
-            _ => continue,
-        }
+        Ok(v) => v,
+        Err(e) => throw_error(ctx, exception, &e.message),
     }
-    sample_obj as JSValueRef
-}
-
-/// Parse optional `fields` argument to `variant.samples([fields])`.
-/// Accepts either `["DP", "GQ"]` or `{ DP: true, GQ: true }`.
-unsafe fn parse_requested_fields(
-    ctx: JSContextRef,
-    val: JSValueRef,
-) -> jsc::JsResult<Option<Vec<String>>> {
-    if sys::JSValueIsUndefined(ctx, val) || sys::JSValueIsNull(ctx, val) {
-        return Ok(None);
-    }
-    if sys::JSValueIsArray(ctx, val) {
-        return Ok(Some(value_to_string_vec(ctx, val)?));
-    }
-    if sys::JSValueIsObject(ctx, val) {
-        let mut exc: JSValueRef = ptr::null();
-        let obj = sys::JSValueToObject(ctx, val, &mut exc);
-        if !exc.is_null() || obj.is_null() {
-            return Err(jsc::JsError::new(jsc::format_exception(ctx, exc)));
-        }
-        let names = sys::JSObjectCopyPropertyNames(ctx, obj);
-        let count = sys::JSPropertyNameArrayGetCount(names);
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let key_ref = sys::JSPropertyNameArrayGetNameAtIndex(names, i);
-            let mut exc: JSValueRef = ptr::null();
-            let prop_val = sys::JSObjectGetProperty(ctx, obj, key_ref, &mut exc);
-            if !exc.is_null() {
-                sys::JSPropertyNameArrayRelease(names);
-                return Err(jsc::JsError::new(jsc::format_exception(ctx, exc)));
-            }
-            if value_to_bool(ctx, prop_val) {
-                out.push(js_string_to_rust(key_ref));
-            }
-        }
-        sys::JSPropertyNameArrayRelease(names);
-        return Ok(Some(out));
-    }
-    Err(jsc::JsError::new(
-        "variant.samples(fields) expects an array of field names or an object",
-    ))
 }
 
 unsafe extern "C" fn variant_samples(
@@ -1274,105 +973,35 @@ unsafe extern "C" fn variant_samples(
     let Some((record, header_map)) = get_variant(ctx, this_object, exception) else {
         return make_undefined(ctx);
     };
-    let requested = if argument_count >= 1 {
-        match parse_requested_fields(ctx, *arguments) {
-            Ok(f) => f,
-            Err(e) => return throw_error(ctx, exception, &e.message),
-        }
+    let fields = if argument_count >= 1 {
+        Some(*arguments)
     } else {
         None
     };
-
-    header_map.ensure_sample_names(record);
-    header_map.ensure_format_fields(record);
-
-    let sample_names_borrow = header_map.sample_names.borrow();
-    let sample_names = sample_names_borrow.as_ref().unwrap();
-    let fields_borrow = header_map.format_fields.borrow();
-    let fields = fields_borrow.as_ref().unwrap();
-
-    let samples_obj = make_empty_object(ctx);
-    let mut sample_objs = Vec::with_capacity(sample_names.len());
-    for js_name in sample_names {
-        let sobj = make_empty_object(ctx);
-        if let Err(e) = set_property_raw(ctx, samples_obj, js_name.as_raw(), sobj as JSValueRef) {
-            return throw_error(ctx, exception, &e.message);
-        }
-        sample_objs.push(sobj);
+    match header_map {
+        Some(hm) => FormatBuffers::get_samples(&hm.buffers, ctx, record, fields, exception),
+        None => standalone_samples(ctx, record, fields, exception),
     }
+}
 
-    for field in fields {
-        if !field.is_gt {
-            if let Some(ref req) = requested {
-                if !req.iter().any(|r| r == &field.tag) {
-                    continue;
-                }
-            }
-        }
-
-        let fmt = record.format(field.tag.as_bytes());
-        match (field.typ, field.is_gt) {
-            (TagType::Integer, _) | (TagType::String, true) => match fmt.integer() {
-                Err(Error::BcfMissingTag { .. }) => continue,
-                Err(e) => {
-                    error!("format tag '{}' error: {:?}", field.tag, e);
-                    continue;
-                }
-                Ok(v) => {
-                    if field.is_gt {
-                        for (sample_id, &sobj) in sample_objs.iter().enumerate() {
-                            if !populate_sample_gt(ctx, header_map, sobj, v[sample_id], exception) {
-                                return make_undefined(ctx);
-                            }
-                        }
-                    } else {
-                        for (sample_id, &sobj) in sample_objs.iter().enumerate() {
-                            let val = handle_format_integer(
-                                ctx, &v, &field.num, sample_id, false, exception,
-                            );
-                            if let Err(e) = set_property_raw(ctx, sobj, field.js_key.as_raw(), val)
-                            {
-                                return throw_error(ctx, exception, &e.message);
-                            }
-                        }
-                    }
-                }
-            },
-            (TagType::Float, _) => match fmt.float() {
-                Err(Error::BcfMissingTag { .. }) => continue,
-                Err(e) => {
-                    error!("format tag '{}' error: {:?}", field.tag, e);
-                    continue;
-                }
-                Ok(v) => {
-                    for (sample_id, &sobj) in sample_objs.iter().enumerate() {
-                        let val = handle_format_float(ctx, &v, &field.num, sample_id, exception);
-                        if let Err(e) = set_property_raw(ctx, sobj, field.js_key.as_raw(), val) {
-                            return throw_error(ctx, exception, &e.message);
-                        }
-                    }
-                }
-            },
-            (TagType::String, _) => match fmt.string() {
-                Err(Error::BcfMissingTag { .. }) => continue,
-                Err(e) => {
-                    error!("format tag '{}' error: {:?}", field.tag, e);
-                    continue;
-                }
-                Ok(v) => {
-                    for (sample_id, &sobj) in sample_objs.iter().enumerate() {
-                        let val = handle_format_string(ctx, &v, &field.num, sample_id, &field.tag);
-                        if let Err(e) = set_property_raw(ctx, sobj, field.js_key.as_raw(), val) {
-                            return throw_error(ctx, exception, &e.message);
-                        }
-                    }
-                }
-            },
-            _ => continue,
-        }
-    }
-
-    samples_obj as JSValueRef
+unsafe extern "C" fn variant_copy(
+    ctx: JSContextRef,
+    _function: JSObjectRef,
+    this_object: JSObjectRef,
+    _argument_count: usize,
+    _arguments: *const JSValueRef,
+    exception: *mut JSValueRef,
+) -> JSValueRef {
+    let Some((record, _)) = get_variant(ctx, this_object, exception) else {
+        return make_undefined(ctx);
+    };
+    let cloned = Box::into_raw(Box::new(record.clone()));
+    let vref = Box::into_raw(Box::new(VariantRef {
+        record: cloned,
+        header_map: ptr::null(),
+        owned: true,
+    }));
+    sys::JSObjectMake(ctx, VARIANT_CLASS.get(), vref as *mut c_void) as JSValueRef
 }
 
 unsafe extern "C" fn variant_to_string(
@@ -1496,6 +1125,11 @@ static VARIANT_STATIC_FUNCTIONS: &[JSStaticFunction] = &[
         attributes: kJSPropertyAttributeNone,
     },
     JSStaticFunction {
+        name: c"copy".as_ptr(),
+        call_as_function: Some(variant_copy),
+        attributes: kJSPropertyAttributeNone,
+    },
+    JSStaticFunction {
         name: c"toString".as_ptr(),
         call_as_function: Some(variant_to_string),
         attributes: kJSPropertyAttributeNone,
@@ -1507,6 +1141,7 @@ static VARIANT_CLASS: LazyClass = LazyClass::new(|| JSClassDefinition {
     class_name: c"Variant".as_ptr(),
     static_values: VARIANT_STATIC_VALUES.as_ptr(),
     static_functions: VARIANT_STATIC_FUNCTIONS.as_ptr(),
+    finalize: Some(variant_finalize),
     convert_to_type: Some(variant_convert_to_type),
     ..Default::default()
 });

@@ -11,7 +11,8 @@ pub use sys::{
     kJSClassAttributeNoAutomaticPrototype, kJSClassAttributeNone, kJSPropertyAttributeDontDelete,
     kJSPropertyAttributeDontEnum, kJSPropertyAttributeNone, kJSPropertyAttributeReadOnly,
     JSClassDefinition, JSClassRef, JSContextRef, JSGlobalContextRef, JSObjectRef,
-    JSPropertyAttributes, JSStaticFunction, JSStaticValue, JSStringRef, JSType, JSValueRef,
+    JSPropertyAttributes, JSStaticFunction, JSStaticValue, JSStringRef, JSType, JSTypedArrayType,
+    JSValueRef,
 };
 
 /// An error raised by JavaScriptCore or a host callback.
@@ -880,6 +881,222 @@ pub unsafe fn value_to_string_map(
     Ok(map)
 }
 
+/// Element types supported by [`SharedTypedArray`].
+pub trait TypedArrayElem: Copy + Default + 'static {
+    const ARRAY_TYPE: JSTypedArrayType;
+}
+
+impl TypedArrayElem for i8 {
+    const ARRAY_TYPE: JSTypedArrayType = JSTypedArrayType::Int8Array;
+}
+impl TypedArrayElem for u8 {
+    const ARRAY_TYPE: JSTypedArrayType = JSTypedArrayType::Uint8Array;
+}
+impl TypedArrayElem for i16 {
+    const ARRAY_TYPE: JSTypedArrayType = JSTypedArrayType::Int16Array;
+}
+impl TypedArrayElem for u16 {
+    const ARRAY_TYPE: JSTypedArrayType = JSTypedArrayType::Uint16Array;
+}
+impl TypedArrayElem for i32 {
+    const ARRAY_TYPE: JSTypedArrayType = JSTypedArrayType::Int32Array;
+}
+impl TypedArrayElem for u32 {
+    const ARRAY_TYPE: JSTypedArrayType = JSTypedArrayType::Uint32Array;
+}
+impl TypedArrayElem for f32 {
+    const ARRAY_TYPE: JSTypedArrayType = JSTypedArrayType::Float32Array;
+}
+impl TypedArrayElem for f64 {
+    const ARRAY_TYPE: JSTypedArrayType = JSTypedArrayType::Float64Array;
+}
+
+unsafe extern "C" fn dealloc_boxed_slice<T>(bytes: *mut c_void, deallocator_context: *mut c_void) {
+    if !bytes.is_null() {
+        let cap = deallocator_context as usize;
+        drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
+            bytes as *mut T,
+            cap,
+        )));
+    }
+}
+
+/// A Rust-writable buffer exposed to JavaScript as a zero-copy `TypedArray`.
+///
+/// The backing memory is owned by the JavaScriptCore `ArrayBuffer` (freed by JSC's GC via its
+/// `bytesDeallocator` once all JS views are collected). Growing the buffer allocates a fresh
+/// backing store and swaps out the `ProtectedObject` handles, so any existing JS views remain
+/// valid until collected and are never freed while still referenced.
+pub struct SharedTypedArray<T: TypedArrayElem> {
+    global_ctx: JSGlobalContextRef,
+    array_buffer: ProtectedObject,
+    typed_array: ProtectedObject,
+    ptr: *mut T,
+    cap: usize,
+}
+
+impl<T: TypedArrayElem> SharedTypedArray<T> {
+    /// Allocate a zero-initialized shared buffer of `cap` elements (at least 1).
+    ///
+    /// # Safety
+    /// `global_ctx` must be a valid `JSGlobalContextRef`.
+    pub unsafe fn new(global_ctx: JSGlobalContextRef, cap: usize) -> JsResult<Self> {
+        let cap = cap.max(1);
+        let mut boxed: Box<[T]> = vec![T::default(); cap].into_boxed_slice();
+        let ptr = boxed.as_mut_ptr();
+        let byte_len = cap * std::mem::size_of::<T>();
+        // Ownership of `boxed` transfers to JSC's `bytesDeallocator` (which JSC guarantees to
+        // invoke even if `JSObjectMakeArrayBufferWithBytesNoCopy` throws an exception).
+        std::mem::forget(boxed);
+
+        let ctx = global_ctx as JSContextRef;
+        let mut exc: JSValueRef = ptr::null();
+        let ab = sys::JSObjectMakeArrayBufferWithBytesNoCopy(
+            ctx,
+            ptr as *mut c_void,
+            byte_len,
+            Some(dealloc_boxed_slice::<T>),
+            cap as *mut c_void,
+            &mut exc,
+        );
+        if !exc.is_null() || ab.is_null() {
+            return Err(JsError::new(format_exception(ctx, exc)));
+        }
+        let array_buffer = ProtectedObject::new(global_ctx, ab);
+
+        let mut exc: JSValueRef = ptr::null();
+        let ta = sys::JSObjectMakeTypedArrayWithArrayBufferAndOffset(
+            ctx,
+            T::ARRAY_TYPE,
+            ab,
+            0,
+            cap,
+            &mut exc,
+        );
+        if !exc.is_null() || ta.is_null() {
+            return Err(JsError::new(format_exception(ctx, exc)));
+        }
+        let typed_array = ProtectedObject::new(global_ctx, ta);
+
+        Ok(Self {
+            global_ctx,
+            array_buffer,
+            typed_array,
+            ptr,
+            cap,
+        })
+    }
+
+    /// Ensure the buffer can hold at least `needed` elements.
+    ///
+    /// Returns `Ok(true)` if a new backing buffer was allocated (meaning the JS `TypedArray` /
+    /// `ArrayBuffer` object identity changed), or `Ok(false)` if the existing buffer sufficed.
+    ///
+    /// # Safety
+    /// No JS code or Rust slice may hold an active mutable alias during growth.
+    pub unsafe fn ensure_capacity(&mut self, needed: usize) -> JsResult<bool> {
+        if needed <= self.cap {
+            return Ok(false);
+        }
+        let new_cap = needed.max(self.cap.saturating_mul(2));
+        let fresh = Self::new(self.global_ctx, new_cap)?;
+        *self = fresh;
+        Ok(true)
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[T] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.cap) }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.cap) }
+    }
+
+    #[inline]
+    pub fn typed_array_raw(&self) -> JSObjectRef {
+        self.typed_array.as_raw()
+    }
+
+    #[inline]
+    pub fn array_buffer_raw(&self) -> JSObjectRef {
+        self.array_buffer.as_raw()
+    }
+
+    /// Return a zero-copy `TypedArray` view over `self[offset_elems..offset_elems + len]`.
+    ///
+    /// When `offset_elems == 0 && len == self.cap`, returns the cached full-capacity `TypedArray`
+    /// with zero JS allocation.
+    ///
+    /// # Safety
+    /// `ctx` must be valid and `offset_elems + len <= self.cap`.
+    pub unsafe fn view(
+        &self,
+        ctx: JSContextRef,
+        offset_elems: usize,
+        len: usize,
+    ) -> JsResult<JSObjectRef> {
+        debug_assert!(offset_elems + len <= self.cap);
+        if offset_elems == 0 && len == self.cap {
+            return Ok(self.typed_array.as_raw());
+        }
+        let mut exc: JSValueRef = ptr::null();
+        let ta = sys::JSObjectMakeTypedArrayWithArrayBufferAndOffset(
+            ctx,
+            T::ARRAY_TYPE,
+            self.array_buffer.as_raw(),
+            offset_elems * std::mem::size_of::<T>(),
+            len,
+            &mut exc,
+        );
+        if !exc.is_null() || ta.is_null() {
+            return Err(JsError::new(format_exception(ctx, exc)));
+        }
+        Ok(ta)
+    }
+}
+
+/// Create a standalone JS `TypedArray` owning a copy of `data` (freed by JSC's GC).
+///
+/// # Safety
+/// `ctx` must be a valid `JSContextRef`.
+pub unsafe fn make_typed_array_from_slice<T: TypedArrayElem>(
+    ctx: JSContextRef,
+    data: &[T],
+) -> JsResult<JSObjectRef> {
+    let mut boxed: Box<[T]> = data.to_vec().into_boxed_slice();
+    let cap = boxed.len();
+    let ptr = boxed.as_mut_ptr();
+    let byte_len = cap * std::mem::size_of::<T>();
+    std::mem::forget(boxed);
+
+    let mut exc: JSValueRef = ptr::null();
+    let ta = sys::JSObjectMakeTypedArrayWithBytesNoCopy(
+        ctx,
+        T::ARRAY_TYPE,
+        ptr as *mut c_void,
+        byte_len,
+        Some(dealloc_boxed_slice::<T>),
+        cap as *mut c_void,
+        &mut exc,
+    );
+    if !exc.is_null() || ta.is_null() {
+        return Err(JsError::new(format_exception(ctx, exc)));
+    }
+    Ok(ta)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,5 +1201,53 @@ mod tests {
         let ctx = JsContext::new();
         let err = ctx.eval("nonexistentVar + 1", None).unwrap_err();
         assert!(err.message.contains("ReferenceError"), "got: {}", err);
+    }
+
+    #[test]
+    fn test_shared_typed_array_zero_copy_and_grow() {
+        let ctx = JsContext::new();
+        let raw = ctx.as_raw();
+        let mut buf = unsafe { SharedTypedArray::<i32>::new(ctx.as_global_raw(), 4).unwrap() };
+        buf.as_mut_slice().copy_from_slice(&[10, 20, 30, 40]);
+
+        unsafe {
+            ctx.set_global("arr", buf.typed_array_raw() as JSValueRef)
+                .unwrap();
+        }
+        let v = ctx
+            .eval("arr.length === 4 && arr[0] === 10 && arr[3] === 40", None)
+            .unwrap();
+        assert!(unsafe { value_to_bool(raw, v) });
+
+        // Overwriting in Rust is immediately visible in JS with no copy.
+        buf.as_mut_slice()[1] = 99;
+        let v = ctx.eval("arr[1] === 99", None).unwrap();
+        assert!(unsafe { value_to_bool(raw, v) });
+
+        // Subview works and shares backing memory.
+        let sub = unsafe { buf.view(raw, 1, 2).unwrap() };
+        unsafe { ctx.set_global("sub", sub as JSValueRef).unwrap() };
+        let v = ctx
+            .eval("sub.length === 2 && sub[0] === 99 && sub[1] === 30", None)
+            .unwrap();
+        assert!(unsafe { value_to_bool(raw, v) });
+
+        // Growing allocates a new buffer; old JS `arr` remains valid until GC.
+        assert!(unsafe { buf.ensure_capacity(10).unwrap() });
+        assert!(buf.capacity() >= 10);
+        buf.as_mut_slice()[0..5].copy_from_slice(&[1, 2, 3, 4, 5]);
+        let v = ctx.eval("arr[1] === 99", None).unwrap();
+        assert!(unsafe { value_to_bool(raw, v) });
+
+        let new_view = unsafe { buf.view(raw, 0, 5).unwrap() };
+        unsafe {
+            ctx.set_global("arr", new_view as JSValueRef).unwrap();
+            ctx.set_global("sub", make_null(raw)).unwrap();
+        }
+        ctx.gc();
+        let v = ctx
+            .eval("arr.length === 5 && arr[4] === 5", None)
+            .unwrap();
+        assert!(unsafe { value_to_bool(raw, v) });
     }
 }

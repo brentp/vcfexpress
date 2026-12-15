@@ -56,7 +56,7 @@ function pprint(val) {
         return;
     }
     try {
-        print(JSON.stringify(val, null, 2));
+        print(JSON.stringify(val, (_k, v) => (ArrayBuffer.isView(v) ? Array.from(v) : v), 2));
     } catch (_) {
         print(String(val));
     }
