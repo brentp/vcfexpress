@@ -1,12 +1,12 @@
-# load the csq code (csq.lua), then add the af_copy field and define `desc` from the header (pre.lua)
-./target/debug/vcfexpress filter -e "csqs = CSQS.new(variant:info('vep'), desc); return csqs:any(function(c) return c.IMPACT == 'HIGH' end)" \
+# load the csq code (csq.js), then add the af_copy field and define `desc` from the header (pre.js)
+./target/debug/vcfexpress filter -e "new CSQS(variant.info('vep'), desc).any(c => c.IMPACT === 'HIGH')" \
         -o var.bcf gnomad.genomes.v4.0.sites.chrY.vcf.bgz \
-        -p scripts/csq.lua \
-        -p scripts/pre.lua \
-        -s 'af_copy=return variant:info("AF", 0)' 
+        -p scripts/csq.js \
+        -p scripts/pre.js \
+        -s 'af_copy=variant.info("AF", 0)'
 
-time ./target/release/vcfexpress filter -e "csqs = CSQS.new(variant:info('vep'), desc); return csqs:any(function(c) return c.IMPACT == 'HIGH' end)" \
-    -s "HIGH_IMPACT=csqs = CSQS.new(variant:info('vep'), desc); return csqs:any(function(c) return c.IMPACT == 'HIGH' end)" \
-    -p scripts/csq.lua \
-    -p scripts/high_impact_header.lua \
-    -o hi.bcf gnomad.genomes.v4.0.sites.chrY.vcf.bgz \
+time ./target/release/vcfexpress filter -e "new CSQS(variant.info('vep'), desc).any(c => c.IMPACT === 'HIGH')" \
+    -s "HIGH_IMPACT=new CSQS(variant.info('vep'), desc).any(c => c.IMPACT === 'HIGH')" \
+    -p scripts/csq.js \
+    -p scripts/high_impact_header.js \
+    -o hi.bcf gnomad.genomes.v4.0.sites.chrY.vcf.bgz

@@ -1,6 +1,6 @@
 /target
 #/Cargo.lock
-examples/add_filter_to_header.lua
+examples/add_filter_to_header.js
 set.vcf.gz
 o
 _test.*

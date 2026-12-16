@@ -11,7 +11,9 @@
 - **CLI**: Filter VCF/BCF files, set INFO fields, run prelude scripts, and output custom text formats with JavaScript template literals.
 - **Self-contained static JS runtime**: Statically links **V8** via the `v8` crate (no system JS/GTK/WebKit dependencies required).
 
-See [js-api.md](js-api.md) for the full JavaScript and Rust library API reference.
+See [js-api.md](js-api.md) for the full JavaScript and Rust library API reference, and
+[examples/README.md](examples/README.md) for worked examples (HWE, genotype probabilities, sample groups,
+VEP/SnpEff annotation parsing, and more).
 
 # Rust Library Usage
 
@@ -98,6 +100,21 @@ vcfexpress filter \
 vcfexpress filter -p prelude.js -e 'variant.format("AD")[0][1] > 0' \
     -s 'af_copy=variant.info("AF", 0)' input.vcf > output.vcf
 ```
+
+## VEP / SnpEff annotations
+
+[`scripts/csq.js`](scripts/csq.js) parses VEP (`CSQ`/`vep`) and SnpEff (`ANN`/`EFF`) INFO fields into objects
+whose properties are named by the header's `Format:` description.
+
+```bash
+# prelude.js:
+#   var desc = parse_description(header.info_get("vep").Description);
+vcfexpress filter -p scripts/csq.js -p prelude.js \
+    -e "new CSQS(variant.info('vep'), desc).any(c => c.IMPACT === 'HIGH' && c.gnomADe_AF < 0.001)" \
+    -o rare-high-impact.bcf input.vcf.gz
+```
+
+See [examples/README.md](examples/README.md#parse-vep--snpeff-annotations) for the full API.
 
 ```js
 // Variant properties & methods

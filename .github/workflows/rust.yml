@@ -3,13 +3,12 @@ name: Rust
 on:
   push:
     branches: [ "main" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
 
 env:
   CARGO_TERM_COLOR: always
-  LUAU_RELEASE_TAG: "0.739"
-  LUAU_UBUNTU_SHA256: "8a9b4b381021722c82d6e6cda0964b5c9e7f354ec1035fcd8b657acc22e49247"
 
 jobs:
   build:
@@ -25,17 +24,49 @@ jobs:
     - name: Run tests
       run: cargo test --verbose
 
-  test_csq:
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
     steps:
     - uses: actions/checkout@v4
-    - name: Install Luau
+
+    - name: Build static Linux x86_64 binary
       run: |
-        mkdir -p "$HOME/.local/bin"
-        curl -fsSL -o /tmp/luau.zip "https://github.com/luau-lang/luau/releases/download/${LUAU_RELEASE_TAG}/luau-ubuntu.zip"
-        echo "${LUAU_UBUNTU_SHA256}  /tmp/luau.zip" | sha256sum -c -
-        unzip -o /tmp/luau.zip luau -d "$HOME/.local/bin"
-        chmod +x "$HOME/.local/bin/luau"
-        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-    - name: Run luau csq tests
-      run: luau scripts/csq.lua -a test
+        docker run --rm \
+          -v "${GITHUB_WORKSPACE}:/work" \
+          -w /work \
+          -e CARGO_TERM_COLOR=always \
+          -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
+          -e LIBCLANG_PATH=/usr/lib \
+          rust:alpine sh -euxc '
+            apk add --no-cache \
+              musl-dev gcc g++ make cmake perl \
+              clang-dev llvm-dev pkgconf linux-headers \
+              curl autoconf automake
+            cargo build --release --target x86_64-unknown-linux-musl
+            strip target/x86_64-unknown-linux-musl/release/vcfexpress
+          '
+
+    - name: Verify static binary
+      run: |
+        cp target/x86_64-unknown-linux-musl/release/vcfexpress vcfexpress-linux-x86_64
+        chmod +x vcfexpress-linux-x86_64
+        file vcfexpress-linux-x86_64
+        file vcfexpress-linux-x86_64 | grep -E "statically linked|static-pie linked"
+        ./vcfexpress-linux-x86_64 --version
+        printf '##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t100\t.\tA\tG\t50\tPASS\t.\nchr1\t200\t.\tC\tT\t10\tPASS\t.\n' \
+          | ./vcfexpress-linux-x86_64 filter -e 'variant.qual > 20' -t '${variant.chrom}:${variant.REF}>${variant.ALT[0]}' - \
+          | grep -qx 'chr1:A>G'
+        sha256sum vcfexpress-linux-x86_64 > vcfexpress-linux-x86_64.sha256
+
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        generate_release_notes: true
+        files: |
+          vcfexpress-linux-x86_64
+          vcfexpress-linux-x86_64.sha256
