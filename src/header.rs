@@ -1,43 +1,44 @@
 //! JavaScript bindings for `rust_htslib::bcf::header::HeaderView`.
 
 use core::ffi::c_void;
-use jsc::{
-    kJSPropertyAttributeNone, make_array_from_iter, make_empty_object, make_null, make_string,
-    make_undefined, private_of_class, set_property, throw_error, value_to_string,
-    value_to_string_map, value_to_string_vec, JSClassDefinition, JSContextRef, JSGlobalContextRef,
-    JSObjectRef, JSStaticFunction, JSStaticValue, JSStringRef, JSType, JSValueRef, JsClass,
-    LazyClass, ProtectedObject,
-};
 use rust_htslib::bcf::header::{Header, HeaderView};
 use rust_htslib::bcf::HeaderRecord;
 use std::collections::HashMap;
 use std::ptr;
 
-/// Pointer + mutability flag + cached `samples` JS array stored in the JS `Header` object's private slot.
+use crate::js::{
+    get_internal_ptr, set_internal_ptr, throw_error, v8_str, value_to_string, value_to_string_map,
+    value_to_string_vec,
+};
+
+static HEADER_TAG: u8 = 0;
+
+#[inline]
+fn header_tag() -> *mut c_void {
+    &HEADER_TAG as *const u8 as *mut c_void
+}
+
+/// Pointer + mutability flag + cached `samples` JS array stored in the JS `Header` object's internal slot.
 pub(crate) struct HeaderRef {
     pub(crate) ptr: *mut HeaderView,
     pub(crate) mutable: bool,
-    pub(crate) global_ctx: JSGlobalContextRef,
-    pub(crate) cached_samples: Option<ProtectedObject>,
+    pub(crate) cached_samples: Option<v8::Global<v8::Array>>,
 }
 
 unsafe fn get_header_ref_mut<'a>(
-    ctx: JSContextRef,
-    obj: JSObjectRef,
-    exception: *mut JSValueRef,
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
 ) -> Option<&'a mut HeaderRef> {
-    let Some(raw) = private_of_class::<HeaderRef>(ctx, obj, HEADER_CLASS.get()) else {
+    let Some(raw) = get_internal_ptr::<HeaderRef>(scope, obj, header_tag()) else {
         throw_error(
-            ctx,
-            exception,
+            scope,
             "Header method called on an object that is not a Header",
         );
         return None;
     };
-    if (*raw).ptr.is_null() {
+    if raw.is_null() || (*raw).ptr.is_null() {
         throw_error(
-            ctx,
-            exception,
+            scope,
             "header is only valid during prelude or expression evaluation",
         );
         return None;
@@ -46,25 +47,19 @@ unsafe fn get_header_ref_mut<'a>(
 }
 
 unsafe fn get_header<'a>(
-    ctx: JSContextRef,
-    obj: JSObjectRef,
-    exception: *mut JSValueRef,
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
 ) -> Option<&'a HeaderView> {
-    get_header_ref_mut(ctx, obj, exception).map(|href| &*href.ptr)
+    get_header_ref_mut(scope, obj).map(|href| &*href.ptr)
 }
 
 unsafe fn get_header_mut<'a>(
-    ctx: JSContextRef,
-    obj: JSObjectRef,
-    exception: *mut JSValueRef,
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
 ) -> Option<&'a mut HeaderView> {
-    let href = get_header_ref_mut(ctx, obj, exception)?;
+    let href = get_header_ref_mut(scope, obj)?;
     if !href.mutable {
-        throw_error(
-            ctx,
-            exception,
-            "header is read-only during variant evaluation",
-        );
+        throw_error(scope, "header is read-only during variant evaluation");
         return None;
     }
     Some(&mut *href.ptr)
@@ -121,19 +116,17 @@ fn find_record(
         .next()
 }
 
-unsafe fn map_to_js_object(
-    ctx: JSContextRef,
+fn map_to_js_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     map: &HashMap<String, String>,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let obj = make_empty_object(ctx);
+) -> v8::Local<'s, v8::Object> {
+    let obj = v8::Object::new(scope);
     for (k, v) in map {
-        let js_v = make_string(ctx, v);
-        if let Err(e) = set_property(ctx, obj, k, js_v) {
-            return throw_error(ctx, exception, &e.message);
-        }
+        let js_k = v8_str(scope, k);
+        let js_v = v8_str(scope, v);
+        obj.set(scope, js_k.into(), js_v.into());
     }
-    obj as JSValueRef
+    obj
 }
 
 fn format_header_to_string(hv: &HeaderView) -> Result<String, String> {
@@ -160,153 +153,142 @@ fn format_header_to_string(hv: &HeaderView) -> Result<String, String> {
     Ok(s)
 }
 
-unsafe extern "C" fn header_get_samples(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some(href) = get_header_ref_mut(ctx, object, exception) else {
-        return make_undefined(ctx);
+fn header_get_samples(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(href) = (unsafe { get_header_ref_mut(scope, args.holder()) }) else {
+        return;
     };
     if let Some(ref cached) = href.cached_samples {
-        return cached.as_raw() as JSValueRef;
+        let local = v8::Local::new(scope, cached);
+        rv.set(local.into());
+        return;
     }
-    let this = &*href.ptr;
-    match make_array_from_iter(
-        ctx,
-        this.samples()
-            .iter()
-            .map(|&s| make_string(ctx, &String::from_utf8_lossy(s))),
-    ) {
-        Ok(arr) => {
-            if !href.global_ctx.is_null() {
-                href.cached_samples = Some(ProtectedObject::new(href.global_ctx, arr));
-            }
-            arr as JSValueRef
-        }
-        Err(e) => throw_error(ctx, exception, &e.message),
+    let this = unsafe { &*href.ptr };
+    let samples = this.samples();
+    let arr = v8::Array::new(scope, samples.len() as i32);
+    for (i, &s) in samples.iter().enumerate() {
+        let js_s = v8_str(scope, &String::from_utf8_lossy(s));
+        arr.set_index(scope, i as u32, js_s.into());
     }
+    href.cached_samples = Some(v8::Global::new(scope, arr));
+    rv.set(arr.into());
 }
 
-unsafe extern "C" fn header_set_samples(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    value: JSValueRef,
-    exception: *mut JSValueRef,
-) -> bool {
-    let Some(href) = get_header_ref_mut(ctx, object, exception) else {
-        return false;
+fn header_set_samples(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    value: v8::Local<'_, v8::Value>,
+    args: v8::PropertyCallbackArguments,
+    _rv: v8::ReturnValue<()>,
+) {
+    let Some(href) = (unsafe { get_header_ref_mut(scope, args.holder()) }) else {
+        return;
     };
     if !href.mutable {
-        throw_error(
-            ctx,
-            exception,
-            "header is read-only during variant evaluation",
-        );
-        return false;
+        throw_error(scope, "header is read-only during variant evaluation");
+        return;
     }
-    let this = &mut *href.ptr;
-    let samples = match value_to_string_vec(ctx, value) {
+    let samples = match value_to_string_vec(scope, value) {
         Ok(s) => s,
         Err(e) => {
-            throw_error(ctx, exception, &e.message);
-            return false;
+            throw_error(scope, &e.message);
+            return;
         }
     };
+    let this = unsafe { &mut *href.ptr };
     let sample_bytes: Vec<&[u8]> = samples.iter().map(|s| s.as_bytes()).collect();
     match Header::from_template_subset(this, &sample_bytes) {
         Ok(h) => {
-            let header_t = rust_htslib::htslib::bcf_hdr_dup(h.inner_ptr());
-            *this = HeaderView::from_ptr(header_t);
+            let header_t = unsafe { rust_htslib::htslib::bcf_hdr_dup(h.inner_ptr()) };
+            *this = unsafe { HeaderView::from_ptr(header_t) };
             href.cached_samples = None;
-            true
         }
         Err(e) => {
-            throw_error(ctx, exception, &e.to_string());
-            false
+            throw_error(scope, &e.to_string());
         }
     }
 }
 
-unsafe extern "C" fn header_info_get(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    argument_count: usize,
-    arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some(this) = get_header(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn header_info_get(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(this) = (unsafe { get_header(scope, args.this()) }) else {
+        return;
     };
-    if argument_count < 1 {
-        return throw_error(ctx, exception, "header.info_get requires a field name");
+    if args.length() < 1 {
+        throw_error(scope, "header.info_get requires a field name");
+        return;
     }
-    let key = match value_to_string(ctx, *arguments) {
+    let key = match value_to_string(scope, args.get(0)) {
         Ok(k) => k,
-        Err(e) => return throw_error(ctx, exception, &e.message),
+        Err(e) => {
+            throw_error(scope, &e.message);
+            return;
+        }
     };
     match find_record(
         &this.header_records(),
         &key,
         rust_htslib::htslib::BCF_HL_INFO,
     ) {
-        Some(map) => map_to_js_object(ctx, &map, exception),
-        None => make_null(ctx),
+        Some(map) => rv.set(map_to_js_object(scope, &map).into()),
+        None => rv.set_null(),
     }
 }
 
-unsafe extern "C" fn header_format_get(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    argument_count: usize,
-    arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some(this) = get_header(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn header_format_get(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(this) = (unsafe { get_header(scope, args.this()) }) else {
+        return;
     };
-    if argument_count < 1 {
-        return throw_error(ctx, exception, "header.format_get requires a field name");
+    if args.length() < 1 {
+        throw_error(scope, "header.format_get requires a field name");
+        return;
     }
-    let key = match value_to_string(ctx, *arguments) {
+    let key = match value_to_string(scope, args.get(0)) {
         Ok(k) => k,
-        Err(e) => return throw_error(ctx, exception, &e.message),
+        Err(e) => {
+            throw_error(scope, &e.message);
+            return;
+        }
     };
     match find_record(
         &this.header_records(),
         &key,
         rust_htslib::htslib::BCF_HL_FMT,
     ) {
-        Some(map) => map_to_js_object(ctx, &map, exception),
-        None => make_null(ctx),
+        Some(map) => rv.set(map_to_js_object(scope, &map).into()),
+        None => rv.set_null(),
     }
 }
 
-unsafe extern "C" fn header_add_info(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    argument_count: usize,
-    arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some(this) = get_header_mut(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn header_add_info(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let Some(this) = (unsafe { get_header_mut(scope, args.this()) }) else {
+        return;
     };
-    if argument_count < 1 {
-        return throw_error(
-            ctx,
-            exception,
-            "header.add_info requires an object argument",
-        );
+    if args.length() < 1 {
+        throw_error(scope, "header.add_info requires an object argument");
+        return;
     }
-    let tbl = match value_to_string_map(ctx, *arguments) {
+    let tbl = match value_to_string_map(scope, args.get(0)) {
         Ok(m) => m,
-        Err(e) => return throw_error(ctx, exception, &e.message),
+        Err(e) => {
+            throw_error(scope, &e.message);
+            return;
+        }
     };
     let line = match (
         handle_hash_get(&tbl, "ID", "info"),
@@ -321,19 +303,20 @@ unsafe extern "C" fn header_add_info(
             )
         }
         (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
-            return throw_error(ctx, exception, &e);
+            throw_error(scope, &e);
+            return;
         }
     };
     let c_str = std::ffi::CString::new(line).expect("CString::new failed");
-    let ret = rust_htslib::htslib::bcf_hdr_append(this.as_ptr(), c_str.as_ptr());
+    let ret = unsafe { rust_htslib::htslib::bcf_hdr_append(this.as_ptr(), c_str.as_ptr()) };
     if ret != 0 {
-        return throw_error(
-            ctx,
-            exception,
+        throw_error(
+            scope,
             &format!("Error adding INFO field for {:?}: {}", tbl, ret),
         );
+        return;
     }
-    let ret = rust_htslib::htslib::bcf_hdr_sync(this.as_ptr());
+    let ret = unsafe { rust_htslib::htslib::bcf_hdr_sync(this.as_ptr()) };
     if ret != 0 {
         log::warn!(
             "Error syncing header after adding INFO field for {:?}: {}",
@@ -341,48 +324,47 @@ unsafe extern "C" fn header_add_info(
             ret
         );
     }
-    make_undefined(ctx)
 }
 
-unsafe extern "C" fn header_add_filter(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    argument_count: usize,
-    arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some(this) = get_header_mut(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn header_add_filter(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let Some(this) = (unsafe { get_header_mut(scope, args.this()) }) else {
+        return;
     };
-    if argument_count < 1 {
-        return throw_error(
-            ctx,
-            exception,
-            "header.add_filter requires an object argument",
-        );
+    if args.length() < 1 {
+        throw_error(scope, "header.add_filter requires an object argument");
+        return;
     }
-    let tbl = match value_to_string_map(ctx, *arguments) {
+    let tbl = match value_to_string_map(scope, args.get(0)) {
         Ok(m) => m,
-        Err(e) => return throw_error(ctx, exception, &e.message),
+        Err(e) => {
+            throw_error(scope, &e.message);
+            return;
+        }
     };
     let line = match (
         handle_hash_get(&tbl, "ID", "filter"),
         handle_hash_get(&tbl, "Description", "filter"),
     ) {
         (Ok(id), Ok(desc)) => format!(r#"##FILTER=<ID={},Description="{}">"#, id, desc),
-        (Err(e), _) | (_, Err(e)) => return throw_error(ctx, exception, &e),
+        (Err(e), _) | (_, Err(e)) => {
+            throw_error(scope, &e);
+            return;
+        }
     };
     let c_str = std::ffi::CString::new(line).expect("CString::new failed");
-    let ret = rust_htslib::htslib::bcf_hdr_append(this.as_ptr(), c_str.as_ptr());
+    let ret = unsafe { rust_htslib::htslib::bcf_hdr_append(this.as_ptr(), c_str.as_ptr()) };
     if ret != 0 {
-        return throw_error(
-            ctx,
-            exception,
+        throw_error(
+            scope,
             &format!("Error adding FILTER field for {:?}: {}", tbl, ret),
         );
+        return;
     }
-    let ret = rust_htslib::htslib::bcf_hdr_sync(this.as_ptr());
+    let ret = unsafe { rust_htslib::htslib::bcf_hdr_sync(this.as_ptr()) };
     if ret != 0 {
         log::warn!(
             "Error syncing header after adding FILTER field for {:?}: {}",
@@ -390,30 +372,26 @@ unsafe extern "C" fn header_add_filter(
             ret
         );
     }
-    make_undefined(ctx)
 }
 
-unsafe extern "C" fn header_add_format(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    argument_count: usize,
-    arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some(this) = get_header_mut(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn header_add_format(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let Some(this) = (unsafe { get_header_mut(scope, args.this()) }) else {
+        return;
     };
-    if argument_count < 1 {
-        return throw_error(
-            ctx,
-            exception,
-            "header.add_format requires an object argument",
-        );
+    if args.length() < 1 {
+        throw_error(scope, "header.add_format requires an object argument");
+        return;
     }
-    let tbl = match value_to_string_map(ctx, *arguments) {
+    let tbl = match value_to_string_map(scope, args.get(0)) {
         Ok(m) => m,
-        Err(e) => return throw_error(ctx, exception, &e.message),
+        Err(e) => {
+            throw_error(scope, &e.message);
+            return;
+        }
     };
     let line = match (
         handle_hash_get(&tbl, "ID", "format"),
@@ -428,160 +406,114 @@ unsafe extern "C" fn header_add_format(
             )
         }
         (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
-            return throw_error(ctx, exception, &e);
+            throw_error(scope, &e);
+            return;
         }
     };
     let c_str = std::ffi::CString::new(line).expect("CString::new failed");
-    let ret = rust_htslib::htslib::bcf_hdr_append(this.as_ptr(), c_str.as_ptr());
+    let ret = unsafe { rust_htslib::htslib::bcf_hdr_append(this.as_ptr(), c_str.as_ptr()) };
     if ret != 0 {
-        return throw_error(
-            ctx,
-            exception,
+        throw_error(
+            scope,
             &format!("Error adding FORMAT field for {:?}: {}", tbl, ret),
         );
+        return;
     }
-    let _ = rust_htslib::htslib::bcf_hdr_sync(this.as_ptr());
-    make_undefined(ctx)
+    let _ = unsafe { rust_htslib::htslib::bcf_hdr_sync(this.as_ptr()) };
 }
 
-unsafe extern "C" fn header_to_string(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    _argument_count: usize,
-    _arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some(this) = get_header(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn header_to_string(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(this) = (unsafe { get_header(scope, args.this()) }) else {
+        return;
     };
     match format_header_to_string(this) {
-        Ok(s) => make_string(ctx, &s),
-        Err(e) => throw_error(ctx, exception, &e),
+        Ok(s) => rv.set(v8_str(scope, &s).into()),
+        Err(e) => throw_error(scope, &e),
     }
 }
 
-unsafe extern "C" fn header_convert_to_type(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    js_type: JSType,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    if js_type == JSType::String {
-        let Some(this) = get_header(ctx, object, exception) else {
-            return make_undefined(ctx);
-        };
-        return match format_header_to_string(this) {
-            Ok(s) => make_string(ctx, &s),
-            Err(e) => throw_error(ctx, exception, &e),
-        };
+pub(crate) fn create_header_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    href: *mut HeaderRef,
+) -> v8::Local<'s, v8::Object> {
+    let tmpl = v8::ObjectTemplate::new(scope);
+    tmpl.set_internal_field_count(2);
+
+    let k_samples = v8_str(scope, "samples");
+    tmpl.set_accessor_with_setter(k_samples.into(), header_get_samples, header_set_samples);
+
+    macro_rules! add_method {
+        ($name:expr, $cb:ident) => {{
+            let k = v8_str(scope, $name);
+            let f = v8::FunctionTemplate::new(scope, $cb);
+            tmpl.set(k.into(), f.into());
+        }};
     }
-    ptr::null()
-}
+    add_method!("info_get", header_info_get);
+    add_method!("format_get", header_format_get);
+    add_method!("add_info", header_add_info);
+    add_method!("add_filter", header_add_filter);
+    add_method!("add_format", header_add_format);
+    add_method!("toString", header_to_string);
 
-static HEADER_STATIC_VALUES: &[JSStaticValue] = &[
-    JSStaticValue {
-        name: c"samples".as_ptr(),
-        get_property: Some(header_get_samples),
-        set_property: Some(header_set_samples),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticValue::EMPTY,
-];
-
-static HEADER_STATIC_FUNCTIONS: &[JSStaticFunction] = &[
-    JSStaticFunction {
-        name: c"info_get".as_ptr(),
-        call_as_function: Some(header_info_get),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticFunction {
-        name: c"format_get".as_ptr(),
-        call_as_function: Some(header_format_get),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticFunction {
-        name: c"add_info".as_ptr(),
-        call_as_function: Some(header_add_info),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticFunction {
-        name: c"add_filter".as_ptr(),
-        call_as_function: Some(header_add_filter),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticFunction {
-        name: c"add_format".as_ptr(),
-        call_as_function: Some(header_add_format),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticFunction {
-        name: c"toString".as_ptr(),
-        call_as_function: Some(header_to_string),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticFunction::EMPTY,
-];
-
-static HEADER_CLASS: LazyClass = LazyClass::new(|| JSClassDefinition {
-    class_name: c"Header".as_ptr(),
-    static_values: HEADER_STATIC_VALUES.as_ptr(),
-    static_functions: HEADER_STATIC_FUNCTIONS.as_ptr(),
-    convert_to_type: Some(header_convert_to_type),
-    ..Default::default()
-});
-
-pub(crate) fn create_header_class() -> JsClass {
-    unsafe { JsClass::retained(HEADER_CLASS.get()) }
+    let obj = tmpl
+        .new_instance(scope)
+        .expect("failed to instantiate Header object");
+    set_internal_ptr(scope, obj, header_tag(), href as *mut c_void);
+    obj
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsc::{sys, value_to_string, JsContext};
+    use crate::js::{
+        call0, clear_internal_ptr, compile_expression, ensure_v8_initialized, value_to_string,
+    };
 
-    fn setup() -> (JsContext, JsClass, HeaderView) {
-        let ctx = JsContext::new();
-        let class = create_header_class();
-
+    fn make_header() -> HeaderView {
         let mut header = Header::new();
         header.push_record(r#"##contig=<ID=chr1,length=10000>"#.as_bytes());
         header.push_sample("Sample1".as_bytes());
         header.push_sample("Sample2".as_bytes());
         unsafe { rust_htslib::htslib::bcf_hdr_sync(header.inner_ptr()) };
         let header_t = unsafe { rust_htslib::htslib::bcf_hdr_dup(header.inner_ptr()) };
-        let header_view = unsafe { HeaderView::from_ptr(header_t) };
-
-        (ctx, class, header_view)
+        unsafe { HeaderView::from_ptr(header_t) }
     }
 
-    fn eval_with_header(
-        ctx: &JsContext,
-        class: &JsClass,
-        hv: &mut HeaderView,
-        code: &str,
-    ) -> String {
+    fn eval_with_header(hv: &mut HeaderView, code: &str) -> String {
+        ensure_v8_initialized();
+        let isolate = &mut v8::Isolate::new(Default::default());
+        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+        let mut scope = scope.init();
+        let context = v8::Context::new(&scope, Default::default());
+        let scope = &mut v8::ContextScope::new(&mut scope, context);
+
         let mut href = HeaderRef {
             ptr: hv as *mut HeaderView,
             mutable: true,
-            global_ctx: ctx.as_global_raw(),
             cached_samples: None,
         };
-        let obj = unsafe { ctx.make_object(class, &mut href as *mut HeaderRef as *mut c_void) };
-        unsafe { ctx.set_global("header", obj as JSValueRef).unwrap() };
-        let f = ctx.compile_expression(code, None).unwrap();
-        let res = f.call0().unwrap();
-        let s = unsafe { value_to_string(ctx.as_raw(), res) }.unwrap();
-        unsafe { sys::JSObjectSetPrivate(obj, ptr::null_mut()) };
+        let obj = create_header_object(scope, &mut href as *mut HeaderRef);
+        let global = context.global(scope);
+        let k = v8_str(scope, "header");
+        global.set(scope, k.into(), obj.into());
+
+        let f = compile_expression(scope, code, None).unwrap();
+        let res = call0(scope, &f).unwrap();
+        let s = value_to_string(scope, res).unwrap();
+        clear_internal_ptr(scope, obj);
+        href.cached_samples = None;
         s
     }
 
     #[test]
     fn test_js_header_samples() {
-        let (ctx, class, mut hv) = setup();
+        let mut hv = make_header();
         let res = eval_with_header(
-            &ctx,
-            &class,
             &mut hv,
             r#"
             header.samples = ["Sample1"];
@@ -593,10 +525,8 @@ mod tests {
 
     #[test]
     fn test_add_info() {
-        let (ctx, class, mut hv) = setup();
+        let mut hv = make_header();
         let res = eval_with_header(
-            &ctx,
-            &class,
             &mut hv,
             r#"
             header.add_info({ID: "TEST", Number: "1", Type: "Integer", Description: "Test field"});
@@ -609,10 +539,8 @@ mod tests {
 
     #[test]
     fn test_add_filter() {
-        let (ctx, class, mut hv) = setup();
+        let mut hv = make_header();
         let res = eval_with_header(
-            &ctx,
-            &class,
             &mut hv,
             r#"
             header.add_filter({ID: "LowQual", Description: "Qual less than 50"});
@@ -624,10 +552,8 @@ mod tests {
 
     #[test]
     fn test_add_format() {
-        let (ctx, class, mut hv) = setup();
+        let mut hv = make_header();
         let res = eval_with_header(
-            &ctx,
-            &class,
             &mut hv,
             r#"
             header.add_format({ID: "TEST", Number: "1", Type: "Integer", Description: "Test field"});
@@ -640,10 +566,8 @@ mod tests {
 
     #[test]
     fn test_info_get() {
-        let (ctx, class, mut hv) = setup();
+        let mut hv = make_header();
         let res = eval_with_header(
-            &ctx,
-            &class,
             &mut hv,
             r#"
             header.add_info({ID: "TEST", Number: "1", Type: "Integer", Description: "Test field"});

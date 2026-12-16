@@ -1,19 +1,12 @@
 //! Zero-copy shared `TypedArray` buffers and JS runtime for FORMAT fields, genotypes, and samples.
 //!
 //! Numeric FORMAT fields and raw BCF genotypes are decoded directly by `htslib` into
-//! `SharedTypedArray<i32>` / `SharedTypedArray<f32>` buffers backed by JSC `ArrayBuffer`s.
+//! `SharedTypedArray<i32>` / `SharedTypedArray<f32>` buffers backed by V8 `ArrayBuffer`s.
 //! Buffers are populated lazily on first access per variant (tracked by a generation counter
 //! in `META`) and never `realloc`-ed by `htslib`: capacity is always checked against `fmt->n`
 //! before calling `bcf_get_format_values`.
 
 use core::ffi::c_void;
-use jsc::{
-    format_exception, make_array, make_bool, make_empty_object, make_null, make_number,
-    make_string, make_typed_array_from_slice, make_undefined, set_property_raw, sys, throw_error,
-    value_to_bool, value_to_number, value_to_string_vec, ArrayBuilder, JSContextRef,
-    JSGlobalContextRef, JSObjectRef, JSValueRef, JsError, JsResult, JsString, ProtectedObject,
-    SharedTypedArray,
-};
 use rust_htslib::bcf;
 use rust_htslib::bcf::header::{HeaderView, TagLength, TagType};
 use rust_htslib::bcf::record::GenotypeAllele;
@@ -21,6 +14,11 @@ use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::ffi::CString;
 use std::ptr;
+
+use crate::js::{
+    eval_script, format_try_catch, make_typed_array_from_slice, throw_error, v8_str,
+    value_to_bool, value_to_number, value_to_string_vec, JsError, JsResult, SharedTypedArray,
+};
 
 const META_GEN: usize = 0;
 const META_NSAMPLES: usize = 1;
@@ -339,22 +337,20 @@ struct FormatEntry {
     /// Cached return value for `variant.format(tag)`:
     /// `(n_samples, n_per_sample, js_object)` where `js_object` is either a `TypedArray`
     /// (for `Fixed(1)`) or a JS `Array` of `TypedArray` subviews (for multi-value tags).
-    cached_view: Option<(usize, usize, ProtectedObject)>,
+    cached_view: Option<(usize, usize, v8::Global<v8::Value>)>,
 }
 
 struct JsRuntime {
-    bridge_obj: ProtectedObject,
-    gt_array: ProtectedObject,
-    samples_map: ProtectedObject,
-    sample_list: ProtectedObject,
-    set_gt_buf: ProtectedObject,
-    set_fmt_buf: ProtectedObject,
-    get_samples_filtered: ProtectedObject,
+    gt_array: v8::Global<v8::Object>,
+    samples_map: v8::Global<v8::Object>,
+    sample_list: v8::Global<v8::Object>,
+    set_gt_buf: v8::Global<v8::Function>,
+    set_fmt_buf: v8::Global<v8::Function>,
+    get_samples_filtered: v8::Global<v8::Function>,
 }
 
 /// Shared zero-copy buffers and JS runtime state owned by [`Engine`].
 pub(crate) struct FormatBuffers {
-    global_ctx: JSGlobalContextRef,
     meta: SharedTypedArray<i32>,
     fmt_n: Option<SharedTypedArray<i32>>,
     fmt_gen: Option<SharedTypedArray<i32>>,
@@ -371,20 +367,14 @@ pub(crate) struct FormatBuffers {
 
 impl Drop for FormatBuffers {
     fn drop(&mut self) {
-        if let Some(ref rt) = self.runtime {
-            unsafe {
-                rt.bridge_obj.set_private(ptr::null_mut());
-            }
-        }
         self.active_record = ptr::null();
     }
 }
 
 impl FormatBuffers {
-    pub(crate) fn new(global_ctx: JSGlobalContextRef) -> JsResult<Self> {
-        let meta = unsafe { SharedTypedArray::new(global_ctx, META_LEN)? };
-        Ok(Self {
-            global_ctx,
+    pub(crate) fn new(scope: &mut v8::PinScope<'_, '_>) -> Self {
+        let meta = SharedTypedArray::new(scope, META_LEN);
+        Self {
             meta,
             fmt_n: None,
             fmt_gen: None,
@@ -396,7 +386,7 @@ impl FormatBuffers {
             gt_cstr: CString::new("GT").unwrap(),
             runtime: None,
             active_record: ptr::null(),
-        })
+        }
     }
 
     /// Advance the generation counter for a new record evaluation (O(1), zero allocations).
@@ -427,7 +417,11 @@ impl FormatBuffers {
     }
 
     /// Populate header metadata and instantiate the JS runtime lazily on first FORMAT/GT/sample use.
-    unsafe fn ensure_initialized(cell: &RefCell<Self>, header: &HeaderView) -> JsResult<()> {
+    unsafe fn ensure_initialized(
+        cell: &RefCell<Self>,
+        scope: &mut v8::PinScope<'_, '_>,
+        header: &HeaderView,
+    ) -> JsResult<()> {
         if cell.borrow().runtime.is_some() {
             return Ok(());
         }
@@ -473,137 +467,124 @@ impl FormatBuffers {
             sample_name_to_id.insert(name.clone(), i);
         }
 
-        let (global_ctx, meta_ta) = {
+        let meta_ta = {
             let mut b = cell.borrow_mut();
-            let gctx = b.global_ctx;
             let n_fmt = entries.len().max(1);
-            b.fmt_n = Some(SharedTypedArray::new(gctx, n_fmt)?);
-            b.fmt_gen = Some(SharedTypedArray::new(gctx, n_fmt)?);
+            b.fmt_n = Some(SharedTypedArray::new(scope, n_fmt));
+            b.fmt_gen = Some(SharedTypedArray::new(scope, n_fmt));
             b.entries = entries;
             b.name_to_id = name_to_id;
             b.sample_name_to_id = sample_name_to_id;
-            (gctx, b.meta.typed_array_raw())
+            b.meta.typed_array_local(scope)
         };
 
-        let ctx = global_ctx as JSContextRef;
         let (fmt_n_ta, fmt_gen_ta, js_fmt_meta) = {
             let b = cell.borrow();
-            let key_name = JsString::new("name");
-            let key_fixed1 = JsString::new("fixed1");
-            let key_is_str = JsString::new("isStr");
-            let key_is_gt = JsString::new("isGt");
-            let mut meta_objs = Vec::with_capacity(b.entries.len());
-            for e in &b.entries {
-                let obj = jsc::make_empty_object(ctx);
-                set_property_raw(ctx, obj, key_name.as_raw(), make_string(ctx, &e.tag))?;
-                set_property_raw(
-                    ctx,
-                    obj,
-                    key_fixed1.as_raw(),
-                    jsc::make_bool(ctx, matches!(e.num, TagLength::Fixed(1))),
-                )?;
-                set_property_raw(
-                    ctx,
-                    obj,
-                    key_is_str.as_raw(),
-                    jsc::make_bool(ctx, matches!(e.typ, TagType::String) && !e.is_gt),
-                )?;
-                set_property_raw(ctx, obj, key_is_gt.as_raw(), jsc::make_bool(ctx, e.is_gt))?;
-                meta_objs.push(obj as JSValueRef);
+            let key_name = v8_str(scope, "name");
+            let key_fixed1 = v8_str(scope, "fixed1");
+            let key_is_str = v8_str(scope, "isStr");
+            let key_is_gt = v8_str(scope, "isGt");
+            let arr = v8::Array::new(scope, b.entries.len() as i32);
+            for (i, e) in b.entries.iter().enumerate() {
+                let obj = v8::Object::new(scope);
+                let tag_s = v8_str(scope, &e.tag);
+                let fixed1 = v8::Boolean::new(scope, matches!(e.num, TagLength::Fixed(1)));
+                let is_str =
+                    v8::Boolean::new(scope, matches!(e.typ, TagType::String) && !e.is_gt);
+                let is_gt = v8::Boolean::new(scope, e.is_gt);
+                obj.set(scope, key_name.into(), tag_s.into());
+                obj.set(scope, key_fixed1.into(), fixed1.into());
+                obj.set(scope, key_is_str.into(), is_str.into());
+                obj.set(scope, key_is_gt.into(), is_gt.into());
+                arr.set_index(scope, i as u32, obj.into());
             }
-            let arr = make_array(ctx, &meta_objs)?;
             (
-                b.fmt_n.as_ref().unwrap().typed_array_raw(),
-                b.fmt_gen.as_ref().unwrap().typed_array_raw(),
+                b.fmt_n.as_ref().unwrap().typed_array_local(scope),
+                b.fmt_gen.as_ref().unwrap().typed_array_local(scope),
                 arr,
             )
         };
 
-        let js_sample_names = {
-            let elems: Vec<JSValueRef> = sample_names
-                .iter()
-                .map(|s| make_string(ctx, s))
-                .collect();
-            make_array(ctx, &elems)?
-        };
+        let js_sample_names = v8::Array::new(scope, sample_names.len() as i32);
+        for (i, s) in sample_names.iter().enumerate() {
+            let js_s = v8_str(scope, s);
+            js_sample_names.set_index(scope, i as u32, js_s.into());
+        }
 
-        // Native callbacks bound to `cell` via a tiny JSC class instance carrying `cell` pointer.
-        let cell_ptr = cell as *const RefCell<Self> as *mut c_void;
-        let bridge_raw = sys::JSObjectMake(ctx, BRIDGE_CLASS.get(), cell_ptr);
-        let bridge_obj = ProtectedObject::new(global_ctx, bridge_raw);
-
-        let load_fmt_fn = make_bound_cb(ctx, bridge_raw, "loadFmt", cb_load_fmt)?;
-        let load_gt_fn = make_bound_cb(ctx, bridge_raw, "loadGt", cb_load_gt)?;
-        let load_fmt_str_fn = make_bound_cb(ctx, bridge_raw, "loadFmtStr", cb_load_fmt_str)?;
+        // Native callbacks bound to `cell` via `v8::External` data.
+        let cell_ext = v8::External::new(scope, cell as *const RefCell<Self> as *mut c_void);
+        let load_fmt_fn = v8::Function::builder(cb_load_fmt)
+            .data(cell_ext.into())
+            .build(scope)
+            .ok_or_else(|| JsError::new("failed to create loadFmt callback"))?;
+        let load_gt_fn = v8::Function::builder(cb_load_gt)
+            .data(cell_ext.into())
+            .build(scope)
+            .ok_or_else(|| JsError::new("failed to create loadGt callback"))?;
+        let load_fmt_str_fn = v8::Function::builder(cb_load_fmt_str)
+            .data(cell_ext.into())
+            .build(scope)
+            .ok_or_else(|| JsError::new("failed to create loadFmtStr callback"))?;
 
         // Evaluate the runtime factory and invoke it.
-        let script = JsString::new(RUNTIME_JS);
-        let url = JsString::new("vcfexpress:buffers.js");
-        let mut exc: JSValueRef = ptr::null();
-        let factory_val = sys::JSEvaluateScript(
-            ctx,
-            script.as_raw(),
-            ptr::null_mut(),
-            url.as_raw(),
-            1,
-            &mut exc,
-        );
-        if !exc.is_null() || factory_val.is_null() {
-            return Err(JsError::new(format_exception(ctx, exc)));
-        }
-        let factory_obj = sys::JSValueToObject(ctx, factory_val, &mut exc);
-        if !exc.is_null() || factory_obj.is_null() {
-            return Err(JsError::new(format_exception(ctx, exc)));
-        }
+        let factory_val = eval_script(scope, RUNTIME_JS, Some("vcfexpress:buffers.js"))?;
+        let factory_fn = v8::Local::<v8::Function>::try_from(factory_val)
+            .map_err(|_| JsError::new("buffers runtime did not return a function"))?;
 
-        let args = [
-            meta_ta as JSValueRef,
-            fmt_n_ta as JSValueRef,
-            fmt_gen_ta as JSValueRef,
-            js_sample_names as JSValueRef,
-            js_fmt_meta as JSValueRef,
-            load_fmt_fn as JSValueRef,
-            load_gt_fn as JSValueRef,
-            load_fmt_str_fn as JSValueRef,
-        ];
-        let rt_val = sys::JSObjectCallAsFunction(
-            ctx,
-            factory_obj,
-            ptr::null_mut(),
-            args.len(),
-            args.as_ptr(),
-            &mut exc,
-        );
-        if !exc.is_null() || rt_val.is_null() {
-            return Err(JsError::new(format_exception(ctx, exc)));
-        }
-        let rt_obj = sys::JSValueToObject(ctx, rt_val, &mut exc);
-        if !exc.is_null() || rt_obj.is_null() {
-            return Err(JsError::new(format_exception(ctx, exc)));
-        }
+        let rt_val = {
+            let tc = std::pin::pin!(v8::TryCatch::new(scope));
+            let mut tc = tc.init();
+            let args: [v8::Local<v8::Value>; 8] = [
+                meta_ta.into(),
+                fmt_n_ta.into(),
+                fmt_gen_ta.into(),
+                js_sample_names.into(),
+                js_fmt_meta.into(),
+                load_fmt_fn.into(),
+                load_gt_fn.into(),
+                load_fmt_str_fn.into(),
+            ];
+            let recv = v8::undefined(&tc).into();
+            match factory_fn.call(&tc, recv, &args) {
+                Some(v) => v,
+                None => {
+                    let exc = tc.exception();
+                    let msg = tc.message();
+                    return Err(format_try_catch(&mut tc, exc, msg));
+                }
+            }
+        };
 
-        let get_obj = |name: &str| -> JsResult<ProtectedObject> {
-            let k = JsString::new(name);
-            let mut e: JSValueRef = ptr::null();
-            let v = sys::JSObjectGetProperty(ctx, rt_obj, k.as_raw(), &mut e);
-            if !e.is_null() {
-                return Err(JsError::new(format_exception(ctx, e)));
-            }
-            let o = sys::JSValueToObject(ctx, v, &mut e);
-            if !e.is_null() || o.is_null() {
-                return Err(JsError::new(format_exception(ctx, e)));
-            }
-            Ok(ProtectedObject::new(global_ctx, o))
+        let rt_obj = v8::Local::<v8::Object>::try_from(rt_val)
+            .map_err(|_| JsError::new("buffers runtime did not return an object"))?;
+
+        let get_obj = |s: &mut v8::PinScope<'_, '_>, name: &str| -> JsResult<v8::Global<v8::Object>> {
+            let k = v8_str(s, name);
+            let v = rt_obj
+                .get(s, k.into())
+                .ok_or_else(|| JsError::new(format!("missing runtime property '{name}'")))?;
+            let o = v8::Local::<v8::Object>::try_from(v)
+                .map_err(|_| JsError::new(format!("runtime property '{name}' is not an object")))?;
+            Ok(v8::Global::new(s, o))
+        };
+        let get_fn = |s: &mut v8::PinScope<'_, '_>, name: &str| -> JsResult<v8::Global<v8::Function>> {
+            let k = v8_str(s, name);
+            let v = rt_obj
+                .get(s, k.into())
+                .ok_or_else(|| JsError::new(format!("missing runtime function '{name}'")))?;
+            let f = v8::Local::<v8::Function>::try_from(v).map_err(|_| {
+                JsError::new(format!("runtime property '{name}' is not a function"))
+            })?;
+            Ok(v8::Global::new(s, f))
         };
 
         let runtime = JsRuntime {
-            bridge_obj,
-            gt_array: get_obj("gtArray")?,
-            samples_map: get_obj("samplesMap")?,
-            sample_list: get_obj("sampleList")?,
-            set_gt_buf: get_obj("setGtBuf")?,
-            set_fmt_buf: get_obj("setFmtBuf")?,
-            get_samples_filtered: get_obj("getSamplesFiltered")?,
+            gt_array: get_obj(scope, "gtArray")?,
+            samples_map: get_obj(scope, "samplesMap")?,
+            sample_list: get_obj(scope, "sampleList")?,
+            set_gt_buf: get_fn(scope, "setGtBuf")?,
+            set_fmt_buf: get_fn(scope, "setFmtBuf")?,
+            get_samples_filtered: get_fn(scope, "getSamplesFiltered")?,
         };
         cell.borrow_mut().runtime = Some(runtime);
         Ok(())
@@ -611,7 +592,11 @@ impl FormatBuffers {
 
     /// Ensure `GT` is decoded into `gt_buf` for the active record.
     /// Returns `Ok(ploidy)` (`0` if GT is absent on this record).
-    unsafe fn load_gt_inner(&mut self, record: &bcf::Record) -> JsResult<usize> {
+    unsafe fn load_gt_inner(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        record: &bcf::Record,
+    ) -> JsResult<usize> {
         let cur_gen = self.generation;
         if self.meta.as_slice()[META_GT_GEN] == cur_gen {
             return Ok(self.meta.as_slice()[META_GT_PLOIDY] as usize);
@@ -640,9 +625,9 @@ impl FormatBuffers {
         }
 
         let changed = match &mut self.gt_buf {
-            Some(buf) => buf.ensure_capacity(needed)?,
+            Some(buf) => buf.ensure_capacity(scope, needed),
             None => {
-                self.gt_buf = Some(SharedTypedArray::new(self.global_ctx, needed)?);
+                self.gt_buf = Some(SharedTypedArray::new(scope, needed));
                 true
             }
         };
@@ -659,7 +644,7 @@ impl FormatBuffers {
             &mut ndst,
             rust_htslib::htslib::BCF_HT_INT as i32,
         );
-        debug_assert_eq!(dst, orig_dst, "htslib must never realloc JSC-owned GT buffer");
+        debug_assert_eq!(dst, orig_dst, "htslib must never realloc V8-owned GT buffer");
 
         if ret <= 0 {
             let m = self.meta.as_mut_slice();
@@ -669,20 +654,16 @@ impl FormatBuffers {
         }
 
         if changed {
-            let ta = buf.typed_array_raw() as JSValueRef;
+            let ta: v8::Local<v8::Value> = buf.typed_array_local(scope).into();
             if let Some(ref rt) = self.runtime {
-                let ctx = self.global_ctx as JSContextRef;
-                let mut exc: JSValueRef = ptr::null();
-                sys::JSObjectCallAsFunction(
-                    ctx,
-                    rt.set_gt_buf.as_raw(),
-                    ptr::null_mut(),
-                    1,
-                    &ta,
-                    &mut exc,
-                );
-                if !exc.is_null() {
-                    return Err(JsError::new(format_exception(ctx, exc)));
+                let tc = std::pin::pin!(v8::TryCatch::new(scope));
+                let mut tc = tc.init();
+                let set_fn = v8::Local::new(&tc, &rt.set_gt_buf);
+                let recv = v8::undefined(&tc).into();
+                if set_fn.call(&tc, recv, &[ta]).is_none() {
+                    let exc = tc.exception();
+                    let msg = tc.message();
+                    return Err(format_try_catch(&mut tc, exc, msg));
                 }
             }
         }
@@ -695,7 +676,12 @@ impl FormatBuffers {
 
     /// Ensure numeric FORMAT tag `id` is decoded into its `SharedTypedArray` for `record`.
     /// Returns `Ok(n_per_sample)` (`0` if absent on this record).
-    unsafe fn load_fmt_inner(&mut self, record: &bcf::Record, id: usize) -> JsResult<usize> {
+    unsafe fn load_fmt_inner(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        record: &bcf::Record,
+        id: usize,
+    ) -> JsResult<usize> {
         let cur_gen = self.generation;
         if self.entries[id].last_gen == cur_gen {
             return Ok(self.entries[id].last_n_per_sample);
@@ -734,17 +720,16 @@ impl FormatBuffers {
             return Ok(0);
         }
 
-        let gctx = self.global_ctx;
         let typ = self.entries[id].typ;
         let changed = match (&mut self.entries[id].buf, typ) {
-            (TagBuf::Int(b), TagType::Integer) => b.ensure_capacity(needed)?,
-            (TagBuf::Float(b), TagType::Float) => b.ensure_capacity(needed)?,
+            (TagBuf::Int(b), TagType::Integer) => b.ensure_capacity(scope, needed),
+            (TagBuf::Float(b), TagType::Float) => b.ensure_capacity(scope, needed),
             (slot @ TagBuf::Uninit, TagType::Integer) => {
-                *slot = TagBuf::Int(SharedTypedArray::new(gctx, needed)?);
+                *slot = TagBuf::Int(SharedTypedArray::new(scope, needed));
                 true
             }
             (slot @ TagBuf::Uninit, TagType::Float) => {
-                *slot = TagBuf::Float(SharedTypedArray::new(gctx, needed)?);
+                *slot = TagBuf::Float(SharedTypedArray::new(scope, needed));
                 true
             }
             _ => {
@@ -759,18 +744,18 @@ impl FormatBuffers {
             self.entries[id].cached_view = None;
         }
 
-        let (mut dst, mut ndst, ht_type, ta_raw) = match &mut self.entries[id].buf {
+        let (mut dst, mut ndst, ht_type, ta_local) = match &mut self.entries[id].buf {
             TagBuf::Int(b) => (
                 b.as_mut_ptr() as *mut c_void,
                 b.capacity() as i32,
                 rust_htslib::htslib::BCF_HT_INT as i32,
-                b.typed_array_raw(),
+                b.typed_array_local(scope),
             ),
             TagBuf::Float(b) => (
                 b.as_mut_ptr() as *mut c_void,
                 b.capacity() as i32,
                 rust_htslib::htslib::BCF_HT_REAL as i32,
-                b.typed_array_raw(),
+                b.typed_array_local(scope),
             ),
             TagBuf::Uninit => unreachable!(),
         };
@@ -784,7 +769,7 @@ impl FormatBuffers {
             &mut ndst,
             ht_type,
         );
-        debug_assert_eq!(dst, orig_dst, "htslib must never realloc JSC-owned FORMAT buffer");
+        debug_assert_eq!(dst, orig_dst, "htslib must never realloc V8-owned FORMAT buffer");
 
         if ret <= 0 {
             self.entries[id].last_gen = cur_gen;
@@ -800,19 +785,16 @@ impl FormatBuffers {
 
         if changed {
             if let Some(ref rt) = self.runtime {
-                let ctx = gctx as JSContextRef;
-                let args = [make_number(ctx, id as f64), ta_raw as JSValueRef];
-                let mut exc: JSValueRef = ptr::null();
-                sys::JSObjectCallAsFunction(
-                    ctx,
-                    rt.set_fmt_buf.as_raw(),
-                    ptr::null_mut(),
-                    2,
-                    args.as_ptr(),
-                    &mut exc,
-                );
-                if !exc.is_null() {
-                    return Err(JsError::new(format_exception(ctx, exc)));
+                let tc = std::pin::pin!(v8::TryCatch::new(scope));
+                let mut tc = tc.init();
+                let set_fn = v8::Local::new(&tc, &rt.set_fmt_buf);
+                let id_val = v8::Integer::new(&tc, id as i32).into();
+                let ta_val: v8::Local<v8::Value> = ta_local.into();
+                let recv = v8::undefined(&tc).into();
+                if set_fn.call(&tc, recv, &[id_val, ta_val]).is_none() {
+                    let exc = tc.exception();
+                    let msg = tc.message();
+                    return Err(format_try_catch(&mut tc, exc, msg));
                 }
             }
         }
@@ -833,311 +815,249 @@ impl FormatBuffers {
     // -----------------------------------------------------------------------
 
     /// Zero-copy `variant.genotypes`.
-    pub(crate) unsafe fn get_genotypes(
+    pub(crate) unsafe fn get_genotypes<'s>(
         cell: &RefCell<Self>,
-        ctx: JSContextRef,
+        scope: &mut v8::PinScope<'s, '_>,
         record: &bcf::Record,
-        exception: *mut JSValueRef,
-    ) -> JSValueRef {
-        if let Err(e) = Self::ensure_initialized(cell, record.header()) {
-            return throw_error(ctx, exception, &e.message);
+    ) -> Option<v8::Local<'s, v8::Value>> {
+        if let Err(e) = Self::ensure_initialized(cell, scope, record.header()) {
+            throw_error(scope, &e.message);
+            return None;
         }
         let mut b = cell.borrow_mut();
-        match b.load_gt_inner(record) {
-            Ok(0) => throw_error(ctx, exception, "tag GT missing from record"),
-            Ok(_) => b.runtime.as_ref().unwrap().gt_array.as_raw() as JSValueRef,
-            Err(e) => throw_error(ctx, exception, &e.message),
+        match b.load_gt_inner(scope, record) {
+            Ok(0) => {
+                throw_error(scope, "tag GT missing from record");
+                None
+            }
+            Ok(_) => {
+                let obj = v8::Local::new(scope, &b.runtime.as_ref().unwrap().gt_array);
+                Some(obj.into())
+            }
+            Err(e) => {
+                throw_error(scope, &e.message);
+                None
+            }
         }
     }
 
     /// Zero-copy `variant.format(tag)` for numeric (`Integer` / `Float`) FORMAT tags.
     /// Returns `Ok(Some(val))` if handled, `Ok(None)` if `tag` is a non-numeric tag (caller handles).
-    pub(crate) unsafe fn get_numeric_format(
+    pub(crate) unsafe fn get_numeric_format<'s>(
         cell: &RefCell<Self>,
-        ctx: JSContextRef,
+        scope: &mut v8::PinScope<'s, '_>,
         record: &bcf::Record,
         tag: &str,
-        exception: *mut JSValueRef,
-    ) -> Option<JSValueRef> {
-        if let Err(e) = Self::ensure_initialized(cell, record.header()) {
-            return Some(throw_error(ctx, exception, &e.message));
-        }
+    ) -> JsResult<Option<v8::Local<'s, v8::Value>>> {
+        Self::ensure_initialized(cell, scope, record.header())?;
         let mut b = cell.borrow_mut();
-        let &id = b.name_to_id.get(tag)?;
+        let Some(&id) = b.name_to_id.get(tag) else {
+            return Ok(None);
+        };
         let entry_typ = b.entries[id].typ;
         if !matches!(entry_typ, TagType::Integer | TagType::Float) || b.entries[id].is_gt {
-            return None;
+            return Ok(None);
         }
 
-        let n_per_sample = match b.load_fmt_inner(record, id) {
-            Ok(0) => return Some(make_null(ctx)),
-            Ok(n) => n,
-            Err(e) => return Some(throw_error(ctx, exception, &e.message)),
+        let n_per_sample = match b.load_fmt_inner(scope, record, id)? {
+            0 => return Ok(Some(v8::null(scope).into())),
+            n => n,
         };
 
         let n_samples = record.sample_count() as usize;
-        let gctx = b.global_ctx;
         let entry = &mut b.entries[id];
 
         if let Some((cn, ck, ref cached)) = entry.cached_view {
             if cn == n_samples && ck == n_per_sample {
-                return Some(cached.as_raw() as JSValueRef);
+                return Ok(Some(v8::Local::new(scope, cached)));
             }
         }
 
         // Build and cache the zero-copy view for (n_samples, n_per_sample).
-        let view_obj = if matches!(entry.num, TagLength::Fixed(1)) {
-            let res = match &entry.buf {
-                TagBuf::Int(ta) => ta.view(ctx, 0, n_samples),
-                TagBuf::Float(ta) => ta.view(ctx, 0, n_samples),
+        let view_val: v8::Local<v8::Value> = if matches!(entry.num, TagLength::Fixed(1)) {
+            match &entry.buf {
+                TagBuf::Int(ta) => ta.view(scope, 0, n_samples).into(),
+                TagBuf::Float(ta) => ta.view(scope, 0, n_samples).into(),
                 TagBuf::Uninit => unreachable!(),
-            };
-            match res {
-                Ok(o) => o,
-                Err(e) => return Some(throw_error(ctx, exception, &e.message)),
             }
         } else {
-            // Array of `n_samples` zero-copy subviews of length `n_per_sample`.
-            let mut builder = match jsc::ArrayBuilder::new(ctx) {
-                Ok(ab) => ab,
-                Err(e) => return Some(throw_error(ctx, exception, &e.message)),
-            };
+            let arr = v8::Array::new(scope, n_samples as i32);
             for i in 0..n_samples {
                 let off = i * n_per_sample;
-                let sub = match &entry.buf {
-                    TagBuf::Int(ta) => ta.view(ctx, off, n_per_sample),
-                    TagBuf::Float(ta) => ta.view(ctx, off, n_per_sample),
+                let sub: v8::Local<v8::Value> = match &entry.buf {
+                    TagBuf::Int(ta) => ta.view(scope, off, n_per_sample).into(),
+                    TagBuf::Float(ta) => ta.view(scope, off, n_per_sample).into(),
                     TagBuf::Uninit => unreachable!(),
                 };
-                match sub {
-                    Ok(s) => {
-                        if let Err(e) = builder.push(s as JSValueRef) {
-                            return Some(throw_error(ctx, exception, &e.message));
-                        }
-                    }
-                    Err(e) => return Some(throw_error(ctx, exception, &e.message)),
-                }
+                arr.set_index(scope, i as u32, sub);
             }
-            builder.finish()
+            arr.into()
         };
 
-        let protected = ProtectedObject::new(gctx, view_obj);
-        let raw = protected.as_raw() as JSValueRef;
-        entry.cached_view = Some((n_samples, n_per_sample, protected));
-        Some(raw)
+        let global_view = v8::Global::new(scope, view_val);
+        entry.cached_view = Some((n_samples, n_per_sample, global_view));
+        Ok(Some(view_val))
     }
 
     /// Zero-copy `variant.sample(name)`.
-    pub(crate) unsafe fn get_sample(
+    pub(crate) unsafe fn get_sample<'s>(
         cell: &RefCell<Self>,
-        ctx: JSContextRef,
+        scope: &mut v8::PinScope<'s, '_>,
         record: &bcf::Record,
         sample_name: &str,
-        exception: *mut JSValueRef,
-    ) -> JSValueRef {
-        if let Err(e) = Self::ensure_initialized(cell, record.header()) {
-            return throw_error(ctx, exception, &e.message);
+    ) -> Option<v8::Local<'s, v8::Value>> {
+        if let Err(e) = Self::ensure_initialized(cell, scope, record.header()) {
+            throw_error(scope, &e.message);
+            return None;
         }
         let b = cell.borrow();
         let Some(&sample_id) = b.sample_name_to_id.get(sample_name) else {
-            return throw_error(
-                ctx,
-                exception,
-                &format!("sample '{}' not found in VCF", sample_name),
-            );
+            throw_error(scope, &format!("sample '{}' not found in VCF", sample_name));
+            return None;
         };
-        let list = b.runtime.as_ref().unwrap().sample_list.as_raw();
-        let mut exc: JSValueRef = ptr::null();
-        let val = sys::JSObjectGetPropertyAtIndex(ctx, list, sample_id as u32, &mut exc);
-        if !exc.is_null() {
-            return throw_error(ctx, exception, &format_exception(ctx, exc));
-        }
-        val
+        let list = v8::Local::new(scope, &b.runtime.as_ref().unwrap().sample_list);
+        drop(b);
+        list.get_index(scope, sample_id as u32)
     }
 
     /// Zero-copy `variant.samples([fields])`.
-    pub(crate) unsafe fn get_samples(
+    pub(crate) unsafe fn get_samples<'s>(
         cell: &RefCell<Self>,
-        ctx: JSContextRef,
+        scope: &mut v8::PinScope<'s, '_>,
         record: &bcf::Record,
-        fields_arg: Option<JSValueRef>,
-        exception: *mut JSValueRef,
-    ) -> JSValueRef {
-        if let Err(e) = Self::ensure_initialized(cell, record.header()) {
-            return throw_error(ctx, exception, &e.message);
+        fields_arg: Option<v8::Local<'_, v8::Value>>,
+    ) -> Option<v8::Local<'s, v8::Value>> {
+        if let Err(e) = Self::ensure_initialized(cell, scope, record.header()) {
+            throw_error(scope, &e.message);
+            return None;
         }
         let b = cell.borrow();
         let rt = b.runtime.as_ref().unwrap();
         let Some(fields) = fields_arg else {
-            return rt.samples_map.as_raw() as JSValueRef;
+            let map = v8::Local::new(scope, &rt.samples_map);
+            return Some(map.into());
         };
-        if sys::JSValueIsUndefined(ctx, fields) || sys::JSValueIsNull(ctx, fields) {
-            return rt.samples_map.as_raw() as JSValueRef;
+        if fields.is_null_or_undefined() {
+            let map = v8::Local::new(scope, &rt.samples_map);
+            return Some(map.into());
         }
-        let get_filtered = rt.get_samples_filtered.as_raw();
+        let get_filtered = v8::Local::new(scope, &rt.get_samples_filtered);
         drop(b);
-        let mut exc: JSValueRef = ptr::null();
-        let val = sys::JSObjectCallAsFunction(ctx, get_filtered, ptr::null_mut(), 1, &fields, &mut exc);
-        if !exc.is_null() {
-            let msg = format_exception(ctx, exc);
-            return throw_error(ctx, exception, &msg);
-        }
-        val
+        let recv = v8::undefined(scope).into();
+        get_filtered.call(scope, recv, &[fields])
     }
 }
 
 // ---------------------------------------------------------------------------
-// Internal bridge class & callbacks for JS -> Rust lazy loading
+// Internal callbacks for JS -> Rust lazy loading
 // ---------------------------------------------------------------------------
-
-static BRIDGE_CLASS: jsc::LazyClass = jsc::LazyClass::new(|| jsc::JSClassDefinition {
-    class_name: c"VcfxBufferBridge".as_ptr(),
-    ..Default::default()
-});
-
-unsafe fn make_bound_cb(
-    ctx: JSContextRef,
-    bridge_obj: JSObjectRef,
-    name: &str,
-    cb: unsafe extern "C" fn(
-        JSContextRef,
-        JSObjectRef,
-        JSObjectRef,
-        usize,
-        *const JSValueRef,
-        *mut JSValueRef,
-    ) -> JSValueRef,
-) -> JsResult<JSObjectRef> {
-    let jname = JsString::new(name);
-    let raw_fn = sys::JSObjectMakeFunctionWithCallback(ctx, jname.as_raw(), Some(cb));
-    // Bind `this` to `bridge_obj` via `fn.bind(bridge_obj)` so the callback can reach `FormatBuffers`.
-    let bind_key = JsString::new("bind");
-    let mut exc: JSValueRef = ptr::null();
-    let bind_val = sys::JSObjectGetProperty(ctx, raw_fn, bind_key.as_raw(), &mut exc);
-    if !exc.is_null() {
-        return Err(JsError::new(format_exception(ctx, exc)));
-    }
-    let bind_fn = sys::JSValueToObject(ctx, bind_val, &mut exc);
-    if !exc.is_null() || bind_fn.is_null() {
-        return Err(JsError::new(format_exception(ctx, exc)));
-    }
-    let arg = bridge_obj as JSValueRef;
-    let bound_val = sys::JSObjectCallAsFunction(ctx, bind_fn, raw_fn, 1, &arg, &mut exc);
-    if !exc.is_null() || bound_val.is_null() {
-        return Err(JsError::new(format_exception(ctx, exc)));
-    }
-    let bound_obj = sys::JSValueToObject(ctx, bound_val, &mut exc);
-    if !exc.is_null() || bound_obj.is_null() {
-        return Err(JsError::new(format_exception(ctx, exc)));
-    }
-    Ok(bound_obj)
-}
 
 unsafe fn bridge_cell<'a>(
-    ctx: JSContextRef,
-    this_object: JSObjectRef,
-    exception: *mut JSValueRef,
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments,
 ) -> Option<&'a RefCell<FormatBuffers>> {
-    let Some(raw) = jsc::private_of_class::<RefCell<FormatBuffers>>(ctx, this_object, BRIDGE_CLASS.get()) else {
-        throw_error(ctx, exception, "internal buffer bridge called with invalid receiver");
+    let Ok(ext) = v8::Local::<v8::External>::try_from(args.data()) else {
+        throw_error(scope, "internal buffer bridge called with invalid data");
         return None;
     };
+    let raw = ext.value() as *const RefCell<FormatBuffers>;
+    if raw.is_null() {
+        throw_error(scope, "internal buffer bridge is no longer valid");
+        return None;
+    }
     Some(&*raw)
 }
 
-unsafe extern "C" fn cb_load_gt(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    _argument_count: usize,
-    _arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some(cell) = bridge_cell(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn cb_load_gt(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let Some(cell) = (unsafe { bridge_cell(scope, &args) }) else {
+        return;
     };
     let mut b = cell.borrow_mut();
     if b.active_record.is_null() {
-        return throw_error(ctx, exception, "variant is only valid during expression evaluation");
+        throw_error(scope, "variant is only valid during expression evaluation");
+        return;
     }
-    let record = &*b.active_record;
-    if let Err(e) = b.load_gt_inner(record) {
-        return throw_error(ctx, exception, &e.message);
+    let record = unsafe { &*b.active_record };
+    if let Err(e) = unsafe { b.load_gt_inner(scope, record) } {
+        throw_error(scope, &e.message);
     }
-    make_undefined(ctx)
 }
 
-unsafe extern "C" fn cb_load_fmt(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    argument_count: usize,
-    arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some(cell) = bridge_cell(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn cb_load_fmt(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
+    let Some(cell) = (unsafe { bridge_cell(scope, &args) }) else {
+        return;
     };
-    if argument_count < 1 {
-        return make_undefined(ctx);
+    if args.length() < 1 {
+        return;
     }
-    let id = match value_to_number(ctx, *arguments) {
+    let id = match value_to_number(scope, args.get(0)) {
         Ok(n) => n as usize,
-        Err(e) => return throw_error(ctx, exception, &e.message),
+        Err(e) => {
+            throw_error(scope, &e.message);
+            return;
+        }
     };
     let mut b = cell.borrow_mut();
     if b.active_record.is_null() {
-        return throw_error(ctx, exception, "variant is only valid during expression evaluation");
+        throw_error(scope, "variant is only valid during expression evaluation");
+        return;
     }
-    let record = &*b.active_record;
+    let record = unsafe { &*b.active_record };
     if id < b.entries.len() {
-        if let Err(e) = b.load_fmt_inner(record, id) {
-            return throw_error(ctx, exception, &e.message);
+        if let Err(e) = unsafe { b.load_fmt_inner(scope, record, id) } {
+            throw_error(scope, &e.message);
         }
     }
-    make_undefined(ctx)
 }
 
-unsafe extern "C" fn cb_load_fmt_str(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    argument_count: usize,
-    arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some(cell) = bridge_cell(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn cb_load_fmt_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(cell) = (unsafe { bridge_cell(scope, &args) }) else {
+        return;
     };
-    if argument_count < 2 {
-        return make_undefined(ctx);
+    if args.length() < 2 {
+        return;
     }
-    let args = std::slice::from_raw_parts(arguments, argument_count);
-    let id = match value_to_number(ctx, args[0]) {
+    let id = match value_to_number(scope, args.get(0)) {
         Ok(n) => n as usize,
-        Err(e) => return throw_error(ctx, exception, &e.message),
+        Err(e) => {
+            throw_error(scope, &e.message);
+            return;
+        }
     };
-    let sample_id = match value_to_number(ctx, args[1]) {
+    let sample_id = match value_to_number(scope, args.get(1)) {
         Ok(n) => n as usize,
-        Err(e) => return throw_error(ctx, exception, &e.message),
+        Err(e) => {
+            throw_error(scope, &e.message);
+            return;
+        }
     };
     let b = cell.borrow();
     if b.active_record.is_null() {
-        return throw_error(ctx, exception, "variant is only valid during expression evaluation");
+        throw_error(scope, "variant is only valid during expression evaluation");
+        return;
     }
-    let record = &*b.active_record;
+    let record = unsafe { &*b.active_record };
     let Some(entry) = b.entries.get(id) else {
-        return make_undefined(ctx);
+        return;
     };
-    match record.format(entry.tag.as_bytes()).string() {
-        Ok(v) => {
-            if matches!(entry.num, TagLength::Fixed(1)) {
-                make_string(ctx, &String::from_utf8_lossy(v[sample_id]))
-            } else {
-                make_null(ctx)
-            }
+    if let Ok(v) = record.format(entry.tag.as_bytes()).string() {
+        if matches!(entry.num, TagLength::Fixed(1)) {
+            rv.set(v8_str(scope, &String::from_utf8_lossy(v[sample_id])).into());
+        } else {
+            rv.set_null();
         }
-        Err(_) => make_undefined(ctx),
     }
 }
 
@@ -1226,14 +1146,16 @@ const STANDALONE_GT_JS: &str = r#"
 "#;
 
 /// Standalone `genotypes` array for an owned `variant.copy()` record.
-pub(crate) unsafe fn standalone_genotypes(
-    ctx: JSContextRef,
+pub(crate) fn standalone_genotypes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     record: &bcf::Record,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
+) -> Option<v8::Local<'s, v8::Value>> {
     let v = match record.format(b"GT").integer() {
         Ok(v) => v,
-        Err(e) => return throw_error(ctx, exception, &e.to_string()),
+        Err(e) => {
+            throw_error(scope, &e.to_string());
+            return None;
+        }
     };
     let n_samples = v.len();
     let ploidy = if n_samples > 0 { v[0].len() } else { 0 };
@@ -1241,125 +1163,81 @@ pub(crate) unsafe fn standalone_genotypes(
     for row in v.iter() {
         flat.extend_from_slice(row);
     }
-    let gt_ta = match make_typed_array_from_slice(ctx, &flat) {
-        Ok(ta) => ta,
-        Err(e) => return throw_error(ctx, exception, &e.message),
+    let gt_ta = make_typed_array_from_slice(scope, &flat);
+    let factory_val = match eval_script(scope, STANDALONE_GT_JS, Some("vcfexpress:standalone_gt.js"))
+    {
+        Ok(v) => v,
+        Err(e) => {
+            throw_error(scope, &e.message);
+            return None;
+        }
     };
-    let script = JsString::new(STANDALONE_GT_JS);
-    let mut exc: JSValueRef = ptr::null();
-    let factory_val = sys::JSEvaluateScript(
-        ctx,
-        script.as_raw(),
-        ptr::null_mut(),
-        ptr::null_mut(),
-        1,
-        &mut exc,
-    );
-    if !exc.is_null() || factory_val.is_null() {
-        return throw_error(ctx, exception, &format_exception(ctx, exc));
-    }
-    let factory_obj = sys::JSValueToObject(ctx, factory_val, &mut exc);
-    if !exc.is_null() || factory_obj.is_null() {
-        return throw_error(ctx, exception, &format_exception(ctx, exc));
-    }
-    let args = [
-        gt_ta as JSValueRef,
-        make_number(ctx, n_samples as f64),
-        make_number(ctx, ploidy as f64),
+    let Ok(factory_fn) = v8::Local::<v8::Function>::try_from(factory_val) else {
+        throw_error(scope, "standalone GT runtime did not return a function");
+        return None;
+    };
+    let args: [v8::Local<v8::Value>; 3] = [
+        gt_ta.into(),
+        v8::Integer::new(scope, n_samples as i32).into(),
+        v8::Integer::new(scope, ploidy as i32).into(),
     ];
-    let res = sys::JSObjectCallAsFunction(
-        ctx,
-        factory_obj,
-        ptr::null_mut(),
-        args.len(),
-        args.as_ptr(),
-        &mut exc,
-    );
-    if !exc.is_null() {
-        return throw_error(ctx, exception, &format_exception(ctx, exc));
-    }
-    res
+    let recv = v8::undefined(scope).into();
+    factory_fn.call(scope, recv, &args)
 }
 
 /// Standalone `format(tag)` for numeric FORMAT tags on an owned `variant.copy()` record.
-pub(crate) unsafe fn standalone_numeric_format(
-    ctx: JSContextRef,
+pub(crate) fn standalone_numeric_format<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     record: &bcf::Record,
     tag: &str,
     typ: TagType,
     num: TagLength,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
+) -> v8::Local<'s, v8::Value> {
     let fmt = record.format(tag.as_bytes());
     match typ {
         TagType::Integer => match fmt.integer() {
             Ok(v) => {
                 if matches!(num, TagLength::Fixed(1)) {
                     let vals: Vec<i32> = v.iter().map(|s| s[0]).collect();
-                    match make_typed_array_from_slice(ctx, &vals) {
-                        Ok(ta) => ta as JSValueRef,
-                        Err(e) => throw_error(ctx, exception, &e.message),
-                    }
+                    make_typed_array_from_slice(scope, &vals).into()
                 } else {
-                    let mut ab = match ArrayBuilder::new(ctx) {
-                        Ok(b) => b,
-                        Err(e) => return throw_error(ctx, exception, &e.message),
-                    };
-                    for row in v.iter() {
-                        match make_typed_array_from_slice(ctx, row) {
-                            Ok(ta) => {
-                                if let Err(e) = ab.push(ta as JSValueRef) {
-                                    return throw_error(ctx, exception, &e.message);
-                                }
-                            }
-                            Err(e) => return throw_error(ctx, exception, &e.message),
-                        }
+                    let arr = v8::Array::new(scope, v.len() as i32);
+                    for (i, row) in v.iter().enumerate() {
+                        let ta = make_typed_array_from_slice(scope, row);
+                        arr.set_index(scope, i as u32, ta.into());
                     }
-                    ab.finish() as JSValueRef
+                    arr.into()
                 }
             }
-            Err(_) => make_null(ctx),
+            Err(_) => v8::null(scope).into(),
         },
         TagType::Float => match fmt.float() {
             Ok(v) => {
                 if matches!(num, TagLength::Fixed(1)) {
                     let vals: Vec<f32> = v.iter().map(|s| s[0]).collect();
-                    match make_typed_array_from_slice(ctx, &vals) {
-                        Ok(ta) => ta as JSValueRef,
-                        Err(e) => throw_error(ctx, exception, &e.message),
-                    }
+                    make_typed_array_from_slice(scope, &vals).into()
                 } else {
-                    let mut ab = match ArrayBuilder::new(ctx) {
-                        Ok(b) => b,
-                        Err(e) => return throw_error(ctx, exception, &e.message),
-                    };
-                    for row in v.iter() {
-                        match make_typed_array_from_slice(ctx, row) {
-                            Ok(ta) => {
-                                if let Err(e) = ab.push(ta as JSValueRef) {
-                                    return throw_error(ctx, exception, &e.message);
-                                }
-                            }
-                            Err(e) => return throw_error(ctx, exception, &e.message),
-                        }
+                    let arr = v8::Array::new(scope, v.len() as i32);
+                    for (i, row) in v.iter().enumerate() {
+                        let ta = make_typed_array_from_slice(scope, row);
+                        arr.set_index(scope, i as u32, ta.into());
                     }
-                    ab.finish() as JSValueRef
+                    arr.into()
                 }
             }
-            Err(_) => make_null(ctx),
+            Err(_) => v8::null(scope).into(),
         },
-        _ => make_null(ctx),
+        _ => v8::null(scope).into(),
     }
 }
 
-unsafe fn populate_standalone_sample_obj(
-    ctx: JSContextRef,
+fn populate_standalone_sample_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     record: &bcf::Record,
     sample_id: usize,
     requested: Option<&[String]>,
-    exception: *mut JSValueRef,
-) -> Option<JSObjectRef> {
-    let obj = make_empty_object(ctx);
+) -> v8::Local<'s, v8::Object> {
+    let obj = v8::Object::new(scope);
     for r in record.header().header_records().iter() {
         let bcf::header::HeaderRecord::Format { values, .. } = r else {
             continue;
@@ -1383,168 +1261,144 @@ unsafe fn populate_standalone_sample_obj(
             (TagType::Integer, _) | (TagType::String, true) => {
                 let Ok(v) = fmt.integer() else { continue };
                 if is_gt {
-                    let mut gt_vals = Vec::new();
-                    let mut phase_vals = Vec::new();
+                    let mut gt_vals: Vec<v8::Local<v8::Value>> = Vec::new();
+                    let mut phase_vals: Vec<v8::Local<v8::Value>> = Vec::new();
                     let mut alts = 0i32;
                     for &raw in v[sample_id] {
                         if raw == rust_htslib::htslib::bcf_int32_vector_end {
                             break;
                         }
                         let ga = GenotypeAllele::from(raw);
-                        phase_vals.push(make_bool(
-                            ctx,
-                            matches!(ga, GenotypeAllele::Phased(_) | GenotypeAllele::PhasedMissing),
-                        ));
+                        phase_vals.push(
+                            v8::Boolean::new(
+                                scope,
+                                matches!(
+                                    ga,
+                                    GenotypeAllele::Phased(_) | GenotypeAllele::PhasedMissing
+                                ),
+                            )
+                            .into(),
+                        );
                         match ga {
                             GenotypeAllele::Phased(i) | GenotypeAllele::Unphased(i) => {
                                 if i > 0 {
                                     alts += 1;
                                 }
-                                gt_vals.push(make_number(ctx, i as f64));
+                                gt_vals.push(v8::Integer::new(scope, i).into());
                             }
                             GenotypeAllele::PhasedMissing | GenotypeAllele::UnphasedMissing => {
-                                gt_vals.push(make_null(ctx));
+                                gt_vals.push(v8::null(scope).into());
                             }
                         }
                     }
-                    let (Ok(gt_arr), Ok(ph_arr)) =
-                        (make_array(ctx, &gt_vals), make_array(ctx, &phase_vals))
-                    else {
-                        throw_error(ctx, exception, "failed to allocate GT arrays");
-                        return None;
-                    };
-                    let _ = jsc::set_property(ctx, obj, "GT", gt_arr as JSValueRef);
-                    let _ = jsc::set_property(ctx, obj, "phase", ph_arr as JSValueRef);
-                    let _ = jsc::set_property(ctx, obj, "alts", make_number(ctx, alts as f64));
+                    let gt_arr = v8::Array::new_with_elements(scope, &gt_vals);
+                    let ph_arr = v8::Array::new_with_elements(scope, &phase_vals);
+                    let k_gt = v8_str(scope, "GT");
+                    let k_phase = v8_str(scope, "phase");
+                    let k_alts = v8_str(scope, "alts");
+                    let v_alts = v8::Integer::new(scope, alts);
+                    obj.set(scope, k_gt.into(), gt_arr.into());
+                    obj.set(scope, k_phase.into(), ph_arr.into());
+                    obj.set(scope, k_alts.into(), v_alts.into());
                 } else {
-                    let val = if matches!(num, TagLength::Fixed(1)) {
-                        make_number(ctx, v[sample_id][0] as f64)
+                    let val: v8::Local<v8::Value> = if matches!(num, TagLength::Fixed(1)) {
+                        v8::Integer::new(scope, v[sample_id][0]).into()
                     } else {
-                        match make_typed_array_from_slice(ctx, v[sample_id]) {
-                            Ok(ta) => ta as JSValueRef,
-                            Err(e) => {
-                                throw_error(ctx, exception, &e.message);
-                                return None;
-                            }
-                        }
+                        make_typed_array_from_slice(scope, v[sample_id]).into()
                     };
-                    let _ = jsc::set_property(ctx, obj, tag, val);
+                    let k = v8_str(scope, tag);
+                    obj.set(scope, k.into(), val);
                 }
             }
             (TagType::Float, _) => {
                 let Ok(v) = fmt.float() else { continue };
-                let val = if matches!(num, TagLength::Fixed(1)) {
-                    make_number(ctx, f64::from(v[sample_id][0]))
+                let val: v8::Local<v8::Value> = if matches!(num, TagLength::Fixed(1)) {
+                    v8::Number::new(scope, f64::from(v[sample_id][0])).into()
                 } else {
-                    match make_typed_array_from_slice(ctx, v[sample_id]) {
-                        Ok(ta) => ta as JSValueRef,
-                        Err(e) => {
-                            throw_error(ctx, exception, &e.message);
-                            return None;
-                        }
-                    }
+                    make_typed_array_from_slice(scope, v[sample_id]).into()
                 };
-                let _ = jsc::set_property(ctx, obj, tag, val);
+                let k = v8_str(scope, tag);
+                obj.set(scope, k.into(), val);
             }
             (TagType::String, _) => {
                 let Ok(v) = fmt.string() else { continue };
-                let val = if matches!(num, TagLength::Fixed(1)) {
-                    make_string(ctx, &String::from_utf8_lossy(v[sample_id]))
+                let val: v8::Local<v8::Value> = if matches!(num, TagLength::Fixed(1)) {
+                    v8_str(scope, &String::from_utf8_lossy(v[sample_id])).into()
                 } else {
-                    make_null(ctx)
+                    v8::null(scope).into()
                 };
-                let _ = jsc::set_property(ctx, obj, tag, val);
+                let k = v8_str(scope, tag);
+                obj.set(scope, k.into(), val);
             }
             _ => {}
         }
     }
-    Some(obj)
+    obj
 }
 
 /// Standalone `sample(name)` for an owned `variant.copy()` record.
-pub(crate) unsafe fn standalone_sample(
-    ctx: JSContextRef,
+pub(crate) fn standalone_sample<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     record: &bcf::Record,
     sample_name: &str,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
+) -> Option<v8::Local<'s, v8::Value>> {
     let Some(sample_id) = record.header().sample_id(sample_name.as_bytes()) else {
-        return throw_error(
-            ctx,
-            exception,
-            &format!("sample '{}' not found in VCF", sample_name),
-        );
+        throw_error(scope, &format!("sample '{}' not found in VCF", sample_name));
+        return None;
     };
-    match populate_standalone_sample_obj(ctx, record, sample_id, None, exception) {
-        Some(o) => o as JSValueRef,
-        None => make_undefined(ctx),
-    }
+    Some(populate_standalone_sample_obj(scope, record, sample_id, None).into())
 }
 
 /// Standalone `samples([fields])` for an owned `variant.copy()` record.
-pub(crate) unsafe fn standalone_samples(
-    ctx: JSContextRef,
+pub(crate) fn standalone_samples<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     record: &bcf::Record,
-    fields_arg: Option<JSValueRef>,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
+    fields_arg: Option<v8::Local<'_, v8::Value>>,
+) -> Option<v8::Local<'s, v8::Value>> {
     let requested: Option<Vec<String>> = match fields_arg {
         None => None,
-        Some(v) if sys::JSValueIsUndefined(ctx, v) || sys::JSValueIsNull(ctx, v) => None,
-        Some(v) if sys::JSValueIsArray(ctx, v) => match value_to_string_vec(ctx, v) {
+        Some(v) if v.is_null_or_undefined() => None,
+        Some(v) if v.is_array() => match value_to_string_vec(scope, v) {
             Ok(list) => Some(list),
-            Err(e) => return throw_error(ctx, exception, &e.message),
+            Err(e) => {
+                throw_error(scope, &e.message);
+                return None;
+            }
         },
-        Some(v) if sys::JSValueIsObject(ctx, v) => {
-            let mut exc: JSValueRef = ptr::null();
-            let obj = sys::JSValueToObject(ctx, v, &mut exc);
-            if !exc.is_null() || obj.is_null() {
-                return throw_error(ctx, exception, &format_exception(ctx, exc));
-            }
-            let names = sys::JSObjectCopyPropertyNames(ctx, obj);
-            let count = sys::JSPropertyNameArrayGetCount(names);
-            let mut out = Vec::with_capacity(count);
+        Some(v) if v.is_object() => {
+            let obj = v8::Local::<v8::Object>::try_from(v).ok()?;
+            let names = obj.get_own_property_names(scope, Default::default())?;
+            let count = names.length();
+            let mut out = Vec::with_capacity(count as usize);
             for i in 0..count {
-                let key_ref = sys::JSPropertyNameArrayGetNameAtIndex(names, i);
-                let mut exc: JSValueRef = ptr::null();
-                let pv = sys::JSObjectGetProperty(ctx, obj, key_ref, &mut exc);
-                if !exc.is_null() {
-                    sys::JSPropertyNameArrayRelease(names);
-                    return throw_error(ctx, exception, &format_exception(ctx, exc));
-                }
-                if value_to_bool(ctx, pv) {
-                    out.push(jsc::js_string_to_rust(key_ref));
+                let key_val = names.get_index(scope, i)?;
+                let pv = obj.get(scope, key_val)?;
+                if value_to_bool(scope, pv) {
+                    if let Some(ks) = key_val.to_string(scope) {
+                        out.push(ks.to_rust_string_lossy(scope));
+                    }
                 }
             }
-            sys::JSPropertyNameArrayRelease(names);
             Some(out)
         }
         Some(_) => {
-            return throw_error(
-                ctx,
-                exception,
+            throw_error(
+                scope,
                 "variant.samples(fields) expects an array of field names or an object",
             );
+            return None;
         }
     };
 
-    let map = make_empty_object(ctx);
+    let map = v8::Object::new(scope);
     for (sample_id, sample_bytes) in record.header().samples().iter().enumerate() {
-        let Some(sobj) = populate_standalone_sample_obj(
-            ctx,
-            record,
-            sample_id,
-            requested.as_deref(),
-            exception,
-        ) else {
-            return make_undefined(ctx);
-        };
+        let sobj =
+            populate_standalone_sample_obj(scope, record, sample_id, requested.as_deref());
         let name = String::from_utf8_lossy(sample_bytes);
-        if let Err(e) = jsc::set_property(ctx, map, &name, sobj as JSValueRef) {
-            return throw_error(ctx, exception, &e.message);
-        }
+        let k = v8_str(scope, &name);
+        map.set(scope, k.into(), sobj.into());
     }
-    map as JSValueRef
+    Some(map.into())
 }
 
 #[cfg(test)]

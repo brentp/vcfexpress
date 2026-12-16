@@ -5,11 +5,11 @@
 
 [![Rust](https://github.com/brentp/vcfexpress/actions/workflows/rust.yml/badge.svg)](https://github.com/brentp/vcfexpress/actions/workflows/rust.yml) [![DOI](https://zenodo.org/badge/786874644.svg)](https://doi.org/10.5281/zenodo.14756837)
 
-`vcfexpress` is a Rust library and CLI tool for evaluating user-defined **JavaScript** expressions (powered by **JavaScriptCore**) to filter, modify, and format VCF/BCF files.
+`vcfexpress` is a Rust library and CLI tool for evaluating user-defined **JavaScript** expressions (powered by **V8**) to filter, modify, and format VCF/BCF files.
 
 - **Drop-in Rust library**: Use `Engine` and `EngineBuilder` to evaluate JS expressions directly on your own `rust_htslib::bcf::Record` stream.
 - **CLI**: Filter VCF/BCF files, set INFO fields, run prelude scripts, and output custom text formats with JavaScript template literals.
-- **Fast native builds**: Uses a thin, zero-dependency `jsc` sub-crate linking the system `JavaScriptCore` framework on macOS and `libjavascriptcoregtk-4.1` on Linux (no GTK/WebKit GUI dependencies).
+- **Self-contained static JS runtime**: Statically links **V8** via the `v8` crate (no system JS/GTK/WebKit dependencies required).
 
 See [js-api.md](js-api.md) for the full JavaScript and Rust library API reference.
 

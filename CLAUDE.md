@@ -4,12 +4,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-VCFExpress is a high-performance Rust library and command-line tool for filtering and processing VCF/BCF files using JavaScript expressions powered by JavaScriptCore.
+VCFExpress is a high-performance Rust library and command-line tool for filtering and processing VCF/BCF files using JavaScript expressions powered by V8.
 
 ## Key Architecture
 
 ### Workspace & Core Components
-- **crates/jsc**: Thin, zero-dependency Rust bindings to the JavaScriptCore C API (`JavaScriptCore` framework on macOS, `javascriptcoregtk-4.1` via `pkg-config` on Linux — no GTK GUI libs required)
+- **src/js.rs**: V8 runtime initialization, error handling, value conversion, expression compilation, and zero-copy `SharedTypedArray` helpers
 - **src/lib.rs**: Public crate re-exports (`Engine`, `EngineBuilder`, `CompiledExpr`, `EvalOutput`, `Error`, `JsError`, `VCFExpress`, `EitherWriter`, `rust_htslib`); internal modules are private
 - **src/engine.rs**: Decoupled, record-oriented `Engine` and `EngineBuilder` API for drop-in embedding
 - **src/variant.rs**: `Variant` JS class bindings and `HeaderMap` tag cache

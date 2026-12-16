@@ -1,6 +1,6 @@
 # VCFExpress JavaScript & Rust Library API
 
-VCFExpress uses **JavaScriptCore** (via the lightweight [`jsc`](crates/jsc) C-API sub-crate) to evaluate user-defined JavaScript expressions on VCF/BCF records.
+VCFExpress uses **V8** (statically linked via the `v8` crate) to evaluate user-defined JavaScript expressions on VCF/BCF records.
 
 ## Expression Syntax
 

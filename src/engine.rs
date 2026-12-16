@@ -22,27 +22,29 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use core::ffi::c_void;
-use jsc::{
-    value_to_bool, value_to_number, value_to_string, value_to_string_into, JSValueRef, JsClass,
-    JsContext, JsFunction, ProtectedObject,
-};
 use rust_htslib::bcf::{
     self,
     header::{Header, HeaderView, TagLength, TagType},
 };
+use std::cell::RefCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use crate::header::{create_header_class, HeaderRef};
+use crate::header::{create_header_object, HeaderRef};
+use crate::js::{
+    call0, clear_internal_ptr, compile_expression, ensure_v8_initialized, eval_script, v8_str,
+    value_to_bool, value_to_number, value_to_string, value_to_string_into, JsError,
+};
 use crate::prelude::install_prelude;
-use crate::variant::{create_variant_class, HeaderMap, VariantRef};
+use crate::variant::{
+    create_variant_object, HeaderMap, OwnedVariants, OwnedVariantsSlot, VariantRef,
+};
 
 /// Errors returned by [`EngineBuilder`] and [`Engine`].
 #[derive(Debug)]
 pub enum Error {
-    Js(jsc::JsError),
+    Js(JsError),
     Htslib(rust_htslib::errors::Error),
     Io(std::io::Error),
     InvalidExpression(String),
@@ -76,8 +78,8 @@ impl std::error::Error for Error {
     }
 }
 
-impl From<jsc::JsError> for Error {
-    fn from(e: jsc::JsError) -> Self {
+impl From<JsError> for Error {
+    fn from(e: JsError) -> Self {
         Error::Js(e)
     }
 }
@@ -96,7 +98,7 @@ impl From<std::io::Error> for Error {
 
 /// A compiled, GC-protected JavaScript expression for ad-hoc evaluation on [`Engine`].
 pub struct CompiledExpr {
-    func: JsFunction,
+    func: v8::Global<v8::Function>,
 }
 
 /// Result of evaluating a single VCF/BCF record with [`Engine::eval`].
@@ -124,7 +126,7 @@ struct CompiledSetInfo {
     tag: String,
     tag_type: TagType,
     _tag_len: TagLength,
-    func: JsFunction,
+    func: v8::Global<v8::Function>,
 }
 
 enum InfoValue {
@@ -141,31 +143,28 @@ enum InfoValue {
 /// `null`, `undefined` and `NaN` (e.g. `AC/AN` with `AN == 0`) mean "no value". For Integer and
 /// Float tags anything other than a JS number is an error rather than being coerced, so a typo
 /// or a wrong field does not silently write `0` or `NaN` for every record.
-///
-/// # Safety
-/// `ctx` and `val` must be valid.
-unsafe fn js_to_info_value(
-    ctx: jsc::JSContextRef,
-    val: JSValueRef,
+fn js_to_info_value(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
     tag: &str,
     typ: &TagType,
 ) -> Result<InfoValue, Error> {
     if matches!(typ, TagType::Flag) {
-        return Ok(InfoValue::Flag(value_to_bool(ctx, val)));
+        return Ok(InfoValue::Flag(value_to_bool(scope, val)));
     }
-    if jsc::sys::JSValueIsUndefined(ctx, val) || jsc::sys::JSValueIsNull(ctx, val) {
+    if val.is_null_or_undefined() {
         return Ok(InfoValue::Missing(*typ));
     }
     if matches!(typ, TagType::String) {
-        return Ok(InfoValue::String(value_to_string(ctx, val)?));
+        return Ok(InfoValue::String(value_to_string(scope, val)?));
     }
-    if !jsc::sys::JSValueIsNumber(ctx, val) {
-        let got = value_to_string(ctx, val).unwrap_or_default();
+    if !val.is_number() {
+        let got = value_to_string(scope, val).unwrap_or_default();
         return Err(Error::InvalidExpression(format!(
             "set-expression for {typ:?} INFO tag '{tag}' must return a number, null or undefined; got '{got}'"
         )));
     }
-    let n = value_to_number(ctx, val)?;
+    let n = value_to_number(scope, val)?;
     if n.is_nan() {
         return Ok(InfoValue::Missing(*typ));
     }
@@ -300,11 +299,12 @@ impl EngineBuilder {
 
     /// Compile all preludes, filters, INFO expressions, and template into an [`Engine`].
     pub fn build(self) -> Result<Engine, Error> {
-        let ctx = JsContext::new();
-        install_prelude(&ctx)?;
-
-        let variant_class = create_variant_class();
-        let header_class = create_header_class();
+        ensure_v8_initialized();
+        let owned_variants = Box::new(OwnedVariants::new());
+        let mut isolate = v8::Isolate::new(Default::default());
+        isolate.set_slot(OwnedVariantsSlot(
+            owned_variants.as_ref() as *const OwnedVariants
+        ));
 
         let mut state = Box::new(EvalState {
             variant: VariantRef {
@@ -315,128 +315,157 @@ impl EngineBuilder {
             header: HeaderRef {
                 ptr: ptr::null_mut(),
                 mutable: false,
-                global_ctx: ctx.as_global_raw(),
                 cached_samples: None,
             },
         });
-        let header_map = Box::new(HeaderMap::new(ctx.as_global_raw())?);
         let mut header_box = Box::new(self.header);
 
-        let variant_obj = unsafe {
-            let raw = ctx.make_object(
-                &variant_class,
-                &mut state.variant as *mut VariantRef as *mut c_void,
-            );
-            ctx.set_global("variant", raw as JSValueRef)?;
-            ProtectedObject::new(ctx.as_global_raw(), raw)
-        };
-        let header_obj = unsafe {
-            let raw = ctx.make_object(
-                &header_class,
-                &mut state.header as *mut HeaderRef as *mut c_void,
-            );
-            ctx.set_global("header", raw as JSValueRef)?;
-            ProtectedObject::new(ctx.as_global_raw(), raw)
-        };
+        let build_result: Result<_, Error> = (|| {
+            let scope = std::pin::pin!(v8::HandleScope::new(&mut isolate));
+            let mut scope = scope.init();
+            let context_local = v8::Context::new(&scope, Default::default());
+            let context = v8::Global::new(&scope, context_local);
+            let scope = &mut v8::ContextScope::new(&mut scope, context_local);
 
-        // Run preludes with mutable `header` bound.
-        {
-            state.header.ptr = header_box.as_mut() as *mut HeaderView;
-            state.header.mutable = true;
-            struct HeaderGuard(*mut HeaderRef);
-            impl Drop for HeaderGuard {
-                fn drop(&mut self) {
-                    unsafe {
-                        (*self.0).ptr = ptr::null_mut();
-                        (*self.0).mutable = false;
+            install_prelude(scope)?;
+
+            let header_map = Box::new(HeaderMap::new(scope)?);
+            let global = context_local.global(scope);
+
+            let variant_local =
+                create_variant_object(scope, &mut state.variant as *mut VariantRef);
+            let k_variant = v8_str(scope, "variant");
+            global.set(scope, k_variant.into(), variant_local.into());
+            let variant_obj = v8::Global::new(scope, variant_local);
+
+            let header_local = create_header_object(scope, &mut state.header as *mut HeaderRef);
+            let k_header = v8_str(scope, "header");
+            global.set(scope, k_header.into(), header_local.into());
+            let header_obj = v8::Global::new(scope, header_local);
+
+            // Run preludes with mutable `header` bound.
+            {
+                state.header.ptr = header_box.as_mut() as *mut HeaderView;
+                state.header.mutable = true;
+                struct HeaderGuard(*mut HeaderRef);
+                impl Drop for HeaderGuard {
+                    fn drop(&mut self) {
+                        unsafe {
+                            (*self.0).ptr = ptr::null_mut();
+                            (*self.0).mutable = false;
+                        }
+                    }
+                }
+                let _guard = HeaderGuard(&mut state.header as *mut HeaderRef);
+
+                for prelude in &self.preludes {
+                    match prelude {
+                        PreludeSource::Code { name, code } => {
+                            eval_script(scope, code, Some(name))?;
+                        }
+                        PreludeSource::File(path) => {
+                            let code = std::fs::read_to_string(path).map_err(|e| {
+                                std::io::Error::new(
+                                    e.kind(),
+                                    format!("Error reading prelude file {}: {}", path.display(), e),
+                                )
+                            })?;
+                            let name = path.to_string_lossy();
+                            eval_script(scope, &code, Some(&name))?;
+                        }
                     }
                 }
             }
-            let _guard = HeaderGuard(&mut state.header as *mut HeaderRef);
 
-            for prelude in &self.preludes {
-                match prelude {
-                    PreludeSource::Code { name, code } => {
-                        ctx.eval(code, Some(name))?;
-                    }
-                    PreludeSource::File(path) => {
-                        let code = std::fs::read_to_string(path).map_err(|e| {
-                            std::io::Error::new(
-                                e.kind(),
-                                format!("Error reading prelude file {}: {}", path.display(), e),
-                            )
-                        })?;
-                        let name = path.to_string_lossy();
-                        ctx.eval(&code, Some(&name))?;
-                    }
+            // Compile filter expressions
+            let mut filters = Vec::with_capacity(self.filters.len());
+            for (i, exp) in self.filters.iter().enumerate() {
+                let name = format!("filter_{}", i);
+                filters.push(compile_expression(scope, exp, Some(&name))?);
+            }
+
+            // Compile set_info expressions
+            let mut set_infos = Vec::with_capacity(self.set_infos.len());
+            for spec in &self.set_infos {
+                if spec.tag.is_empty() {
+                    return Err(Error::InvalidExpression(format!(
+                        "set-expression must have the form NAME=EXPR, got '{}'",
+                        spec.expr
+                    )));
                 }
+                let (tag_type, tag_len) = header_box
+                    .info_type(spec.tag.as_bytes())
+                    .map_err(|_| Error::MissingInfoField(spec.tag.clone()))?;
+                let name = format!("set_info_{}", spec.tag);
+                let func = compile_expression(scope, &spec.expr, Some(&name))?;
+                set_infos.push(CompiledSetInfo {
+                    tag: spec.tag.clone(),
+                    tag_type,
+                    _tag_len: tag_len,
+                    func,
+                });
             }
-        }
 
-        // Compile filter expressions
-        let mut filters = Vec::with_capacity(self.filters.len());
-        for (i, exp) in self.filters.iter().enumerate() {
-            let name = format!("filter_{}", i);
-            filters.push(ctx.compile_expression(exp, Some(&name))?);
-        }
+            // Compile optional template
+            let template = match &self.template {
+                Some(t) => Some(compile_template_fn(scope, t)?),
+                None => None,
+            };
 
-        // Compile set_info expressions
-        let mut set_infos = Vec::with_capacity(self.set_infos.len());
-        for spec in &self.set_infos {
-            if spec.tag.is_empty() {
-                return Err(Error::InvalidExpression(format!(
-                    "set-expression must have the form NAME=EXPR, got '{}'",
-                    spec.expr
-                )));
-            }
-            let (tag_type, tag_len) = header_box
-                .info_type(spec.tag.as_bytes())
-                .map_err(|_| Error::MissingInfoField(spec.tag.clone()))?;
-            let name = format!("set_info_{}", spec.tag);
-            let func = ctx.compile_expression(&spec.expr, Some(&name))?;
-            set_infos.push(CompiledSetInfo {
-                tag: spec.tag.clone(),
-                tag_type,
-                _tag_len: tag_len,
-                func,
-            });
-        }
+            Ok((
+                context,
+                variant_obj,
+                header_obj,
+                header_map,
+                filters,
+                set_infos,
+                template,
+            ))
+        })();
 
-        // Compile optional template
-        let template = match &self.template {
-            Some(t) => Some(compile_template_fn(&ctx, t)?),
-            None => None,
-        };
+        let (context, variant_obj, header_obj, header_map, filters, set_infos, template) =
+            match build_result {
+                Ok(v) => v,
+                Err(e) => {
+                    // Ensure cached_samples Global is dropped before `isolate` drops.
+                    state.header.cached_samples = None;
+                    return Err(e);
+                }
+            };
 
         // Pre-populate header_map pointer once; never changes for the lifetime of Engine.
         state.variant.header_map = header_map.as_ref() as *const HeaderMap;
+        let translator = Translator::new(&header_box)?;
 
         Ok(Engine {
-            ctx,
-            _variant_class: variant_class,
-            _header_class: header_class,
+            context,
             variant_obj,
             header_obj,
-            state,
-            translator: Translator::new(&header_box)?,
-            header: header_box,
-            _header_map: header_map,
             filters,
             set_infos,
             template,
+            state,
+            _header_map: header_map,
+            header: header_box,
+            translator,
             variants_evaluated: 0,
             variants_passing: 0,
+            isolate: RefCell::new(isolate),
+            _owned_variants: owned_variants,
         })
     }
 }
 
-fn compile_template_fn(ctx: &JsContext, template: &str) -> Result<JsFunction, Error> {
+fn compile_template_fn(
+    scope: &mut v8::PinScope<'_, '_>,
+    template: &str,
+) -> Result<v8::Global<v8::Function>, Error> {
     let trimmed = template.trim();
     if !trimmed.contains('`') && !trimmed.contains("return ") {
         let wrapped = format!("`{}`", template);
-        return Ok(ctx.compile_expression(&wrapped, Some("template"))?);
+        return Ok(compile_expression(scope, &wrapped, Some("template"))?);
     }
-    Ok(ctx.compile_expression(template, Some("template"))?)
+    Ok(compile_expression(scope, template, Some("template"))?)
 }
 
 /// Re-points records at a header that includes tags added by prelude scripts.
@@ -477,29 +506,37 @@ struct EvalState {
 /// `bcf::Reader` / `bcf::Writer` and pass `&mut bcf::Record` directly to
 /// [`Engine::eval`], [`Engine::passes`], or ad-hoc `eval_*` methods.
 pub struct Engine {
-    ctx: JsContext,
-    _variant_class: JsClass,
-    _header_class: JsClass,
-    variant_obj: ProtectedObject,
-    header_obj: ProtectedObject,
+    // Field order is load-bearing: all `v8::Global` handles must drop BEFORE `isolate`,
+    // and `_owned_variants` (`Vec<v8::Weak>`) must drop AFTER `isolate` so V8 runs
+    // guaranteed finalizers during `OwnedIsolate::drop`.
+    context: v8::Global<v8::Context>,
+    variant_obj: v8::Global<v8::Object>,
+    header_obj: v8::Global<v8::Object>,
+    filters: Vec<v8::Global<v8::Function>>,
+    set_infos: Vec<CompiledSetInfo>,
+    template: Option<v8::Global<v8::Function>>,
     state: Box<EvalState>,
+    _header_map: Box<HeaderMap>,
     header: Box<HeaderView>,
     translator: Translator,
-    _header_map: Box<HeaderMap>,
-    filters: Vec<JsFunction>,
-    set_infos: Vec<CompiledSetInfo>,
-    template: Option<JsFunction>,
     variants_evaluated: usize,
     variants_passing: usize,
+    isolate: RefCell<v8::OwnedIsolate>,
+    _owned_variants: Box<OwnedVariants>,
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Clear private pointers before `state` / `header_map` / `header` drop.
-        unsafe {
-            self.variant_obj.set_private(ptr::null_mut());
-            self.header_obj.set_private(ptr::null_mut());
-        }
+        let isolate = self.isolate.get_mut();
+        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+        let mut scope = scope.init();
+        let ctx = v8::Local::new(&scope, &self.context);
+        let scope = &mut v8::ContextScope::new(&mut scope, ctx);
+        let v_obj = v8::Local::new(scope, &self.variant_obj);
+        let h_obj = v8::Local::new(scope, &self.header_obj);
+        clear_internal_ptr(scope, v_obj);
+        clear_internal_ptr(scope, h_obj);
+        self.state.header.cached_samples = None;
     }
 }
 
@@ -552,7 +589,12 @@ impl Engine {
 
     /// Execute arbitrary JavaScript code in the engine's global context (e.g. helper functions).
     pub fn exec(&mut self, code: &str) -> Result<(), Error> {
-        self.ctx.eval(code, Some("exec"))?;
+        let isolate = self.isolate.get_mut();
+        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+        let mut scope = scope.init();
+        let ctx = v8::Local::new(&scope, &self.context);
+        let scope = &mut v8::ContextScope::new(&mut scope, ctx);
+        eval_script(scope, code, Some("exec"))?;
         Ok(())
     }
 
@@ -566,19 +608,34 @@ impl Engine {
             )
         })?;
         let name = path.to_string_lossy();
-        self.ctx.eval(&code, Some(&name))?;
+        let isolate = self.isolate.get_mut();
+        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+        let mut scope = scope.init();
+        let ctx = v8::Local::new(&scope, &self.context);
+        let scope = &mut v8::ContextScope::new(&mut scope, ctx);
+        eval_script(scope, &code, Some(&name))?;
         Ok(())
     }
 
     /// Compile an ad-hoc JavaScript expression (implicit return or function body).
     pub fn compile(&self, expr: &str) -> Result<CompiledExpr, Error> {
-        let func = self.ctx.compile_expression(expr, Some("expr"))?;
+        let mut isolate = self.isolate.borrow_mut();
+        let scope = std::pin::pin!(v8::HandleScope::new(&mut *isolate));
+        let mut scope = scope.init();
+        let ctx = v8::Local::new(&scope, &self.context);
+        let scope = &mut v8::ContextScope::new(&mut scope, ctx);
+        let func = compile_expression(scope, expr, Some("expr"))?;
         Ok(CompiledExpr { func })
     }
 
     /// Compile an ad-hoc JavaScript template expression.
     pub fn compile_template(&self, template: &str) -> Result<CompiledExpr, Error> {
-        let func = compile_template_fn(&self.ctx, template)?;
+        let mut isolate = self.isolate.borrow_mut();
+        let scope = std::pin::pin!(v8::HandleScope::new(&mut *isolate));
+        let mut scope = scope.init();
+        let ctx = v8::Local::new(&scope, &self.context);
+        let scope = &mut v8::ContextScope::new(&mut scope, ctx);
+        let func = compile_template_fn(scope, template)?;
         Ok(CompiledExpr { func })
     }
 
@@ -614,10 +671,14 @@ impl Engine {
         let mut results: Vec<(String, InfoValue)> = Vec::with_capacity(self.set_infos.len());
         {
             let _guard = self.bind_record(record);
-            let raw_ctx = self.ctx.as_raw();
+            let isolate = self.isolate.get_mut();
+            let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+            let mut scope = scope.init();
+            let ctx = v8::Local::new(&scope, &self.context);
+            let scope = &mut v8::ContextScope::new(&mut scope, ctx);
             for item in &self.set_infos {
-                let val = item.func.call0()?;
-                let iv = unsafe { js_to_info_value(raw_ctx, val, &item.tag, &item.tag_type)? };
+                let val = call0(scope, &item.func)?;
+                let iv = js_to_info_value(scope, val, &item.tag, &item.tag_type)?;
                 results.push((item.tag.clone(), iv));
             }
         }
@@ -650,15 +711,19 @@ impl Engine {
         }
 
         let _guard = self.bind_record(record);
-        let raw_ctx = self.ctx.as_raw();
+        let isolate = self.isolate.get_mut();
+        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+        let mut scope = scope.init();
+        let ctx = v8::Local::new(&scope, &self.context);
+        let scope = &mut v8::ContextScope::new(&mut scope, ctx);
 
         let passed = if self.filters.is_empty() {
             true
         } else {
             let mut any_pass = false;
             for exp in &self.filters {
-                let val = exp.call0()?;
-                if unsafe { value_to_bool(raw_ctx, val) } {
+                let val = call0(scope, exp)?;
+                if value_to_bool(scope, val) {
                     any_pass = true;
                     break;
                 }
@@ -672,8 +737,8 @@ impl Engine {
 
         self.variants_passing += 1;
         if let Some(ref tmpl) = self.template {
-            let val = tmpl.call0()?;
-            unsafe { value_to_string_into(raw_ctx, val, buf)? };
+            let val = call0(scope, tmpl)?;
+            value_to_string_into(scope, val, buf)?;
         }
         Ok(true)
     }
@@ -698,10 +763,14 @@ impl Engine {
             return Ok(true);
         }
         let _guard = self.bind_record(record);
-        let raw_ctx = self.ctx.as_raw();
+        let isolate = self.isolate.get_mut();
+        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+        let mut scope = scope.init();
+        let ctx = v8::Local::new(&scope, &self.context);
+        let scope = &mut v8::ContextScope::new(&mut scope, ctx);
         for exp in &self.filters {
-            let val = exp.call0()?;
-            if unsafe { value_to_bool(raw_ctx, val) } {
+            let val = call0(scope, exp)?;
+            if value_to_bool(scope, val) {
                 return Ok(true);
             }
         }
@@ -714,8 +783,13 @@ impl Engine {
             return Ok(None);
         }
         let _guard = self.bind_record(record);
-        let val = self.template.as_ref().unwrap().call0()?;
-        let s = unsafe { value_to_string(self.ctx.as_raw(), val)? };
+        let isolate = self.isolate.get_mut();
+        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+        let mut scope = scope.init();
+        let ctx = v8::Local::new(&scope, &self.context);
+        let scope = &mut v8::ContextScope::new(&mut scope, ctx);
+        let val = call0(scope, self.template.as_ref().unwrap())?;
+        let s = value_to_string(scope, val)?;
         Ok(Some(s))
     }
 
@@ -726,8 +800,13 @@ impl Engine {
         record: &mut bcf::Record,
     ) -> Result<bool, Error> {
         let _guard = self.bind_record(record);
-        let val = expr.func.call0()?;
-        Ok(unsafe { value_to_bool(self.ctx.as_raw(), val) })
+        let isolate = self.isolate.get_mut();
+        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+        let mut scope = scope.init();
+        let ctx = v8::Local::new(&scope, &self.context);
+        let scope = &mut v8::ContextScope::new(&mut scope, ctx);
+        let val = call0(scope, &expr.func)?;
+        Ok(value_to_bool(scope, val))
     }
 
     /// Evaluate a compiled ad-hoc expression on `record` as a `String`.
@@ -737,8 +816,13 @@ impl Engine {
         record: &mut bcf::Record,
     ) -> Result<String, Error> {
         let _guard = self.bind_record(record);
-        let val = expr.func.call0()?;
-        Ok(unsafe { value_to_string(self.ctx.as_raw(), val)? })
+        let isolate = self.isolate.get_mut();
+        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+        let mut scope = scope.init();
+        let ctx = v8::Local::new(&scope, &self.context);
+        let scope = &mut v8::ContextScope::new(&mut scope, ctx);
+        let val = call0(scope, &expr.func)?;
+        Ok(value_to_string(scope, val)?)
     }
 
     /// Evaluate a compiled ad-hoc expression on `record` as an `f64`.
@@ -748,8 +832,13 @@ impl Engine {
         record: &mut bcf::Record,
     ) -> Result<f64, Error> {
         let _guard = self.bind_record(record);
-        let val = expr.func.call0()?;
-        Ok(unsafe { value_to_number(self.ctx.as_raw(), val)? })
+        let isolate = self.isolate.get_mut();
+        let scope = std::pin::pin!(v8::HandleScope::new(isolate));
+        let mut scope = scope.init();
+        let ctx = v8::Local::new(&scope, &self.context);
+        let scope = &mut v8::ContextScope::new(&mut scope, ctx);
+        let val = call0(scope, &expr.func)?;
+        Ok(value_to_number(scope, val)?)
     }
 
     /// Evaluate a compiled ad-hoc expression on `record` as an `i64`.

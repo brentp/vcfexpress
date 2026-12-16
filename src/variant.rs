@@ -4,15 +4,11 @@ use crate::buffers::{
     standalone_genotypes, standalone_numeric_format, standalone_sample, standalone_samples,
     FormatBuffers,
 };
-use core::ffi::{c_char, c_void};
-use jsc::{
-    kJSPropertyAttributeNone, kJSPropertyAttributeReadOnly, make_array, make_array_from_iter,
-    make_bool, make_null, make_number, make_string, make_string_from_ref, make_undefined,
-    private_of_class, sys, throw_error, value_to_number, value_to_string, value_to_string_vec,
-    with_value_utf8, JSClassDefinition, JSContextRef, JSGlobalContextRef, JSObjectRef,
-    JSStaticFunction, JSStaticValue, JSStringRef, JSType, JSValueRef, JsClass, JsResult, JsString,
-    LazyClass,
+use crate::js::{
+    get_internal_ptr, set_internal_ptr, throw_error, v8_str, value_to_number, value_to_string,
+    value_to_string_vec, JsResult,
 };
+use core::ffi::{c_char, c_void};
 use log::{debug, error, log_enabled, Level};
 use rust_htslib::bcf;
 use rust_htslib::bcf::header::{TagLength, TagType};
@@ -21,6 +17,40 @@ use rust_htslib::errors::Result;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::ptr;
+
+static VARIANT_TAG: u8 = 0;
+
+#[inline]
+fn variant_tag() -> *mut c_void {
+    &VARIANT_TAG as *const u8 as *mut c_void
+}
+
+/// Holds `v8::Weak` handles for owned `variant.copy()` objects so their guaranteed finalizers
+/// run on GC or isolate disposal. Stored on `Engine` AFTER `isolate` so `Weak::drop` runs
+/// after `OwnedIsolate::drop` has executed all guaranteed finalizers.
+pub(crate) struct OwnedVariants {
+    weaks: RefCell<Vec<v8::Weak<v8::Object>>>,
+}
+
+impl OwnedVariants {
+    pub(crate) fn new() -> Self {
+        Self {
+            weaks: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn push(&self, weak: v8::Weak<v8::Object>) {
+        let mut weaks = self.weaks.borrow_mut();
+        if weaks.len() >= 64 {
+            weaks.retain(|w| !w.is_empty());
+        }
+        weaks.push(weak);
+    }
+}
+
+/// Raw pointer to `Engine`'s `OwnedVariants` stored in an isolate slot so `variant.copy()`
+/// can register weak finalizers without owning any V8 handles inside the isolate slot.
+pub(crate) struct OwnedVariantsSlot(pub(crate) *const OwnedVariants);
 
 /// Reusable raw buffer for 4-byte `htslib::bcf_get_info_values` (`BCF_HT_INT` / `BCF_HT_REAL`).
 const _: () = assert!(std::mem::size_of::<i32>() == std::mem::size_of::<f32>());
@@ -47,38 +77,49 @@ impl Drop for InfoRawBuffer {
     }
 }
 
-/// Per-engine cache of header metadata, pre-interned `JsString`s, and reusable htslib buffers.
+/// Per-engine cache of header metadata, pre-interned V8 strings, and reusable htslib buffers.
 pub struct HeaderMap {
     info_types: RefCell<FxHashMap<String, (TagType, TagLength)>>,
     format_types: RefCell<FxHashMap<String, (TagType, TagLength)>>,
-    chrom_cache: RefCell<FxHashMap<u32, JsString>>,
-    filter_cache: RefCell<FxHashMap<u32, JsString>>,
+    chrom_cache: RefCell<FxHashMap<u32, v8::Global<v8::String>>>,
+    filter_cache: RefCell<FxHashMap<u32, v8::Global<v8::String>>>,
     info_buf: RefCell<InfoRawBuffer>,
     pub(crate) buffers: RefCell<FormatBuffers>,
     // Pre-interned single-base alleles
-    base_a: JsString,
-    base_c: JsString,
-    base_g: JsString,
-    base_t: JsString,
-    base_n: JsString,
-    base_dot: JsString,
+    base_a: v8::Global<v8::String>,
+    base_c: v8::Global<v8::String>,
+    base_g: v8::Global<v8::String>,
+    base_t: v8::Global<v8::String>,
+    base_n: v8::Global<v8::String>,
+    base_dot: v8::Global<v8::String>,
 }
 
 impl HeaderMap {
-    pub fn new(global_ctx: JSGlobalContextRef) -> JsResult<Self> {
+    pub fn new(scope: &mut v8::PinScope<'_, '_>) -> JsResult<Self> {
+        let intern = |s: &mut v8::PinScope<'_, '_>, text: &str| {
+            let local = v8_str(s, text);
+            v8::Global::new(s, local)
+        };
+        let base_a = intern(scope, "A");
+        let base_c = intern(scope, "C");
+        let base_g = intern(scope, "G");
+        let base_t = intern(scope, "T");
+        let base_n = intern(scope, "N");
+        let base_dot = intern(scope, ".");
+        let buffers = FormatBuffers::new(scope);
         Ok(Self {
             info_types: RefCell::new(FxHashMap::default()),
             format_types: RefCell::new(FxHashMap::default()),
             chrom_cache: RefCell::new(FxHashMap::default()),
             filter_cache: RefCell::new(FxHashMap::default()),
             info_buf: RefCell::new(InfoRawBuffer::new()),
-            buffers: RefCell::new(FormatBuffers::new(global_ctx)?),
-            base_a: JsString::new("A"),
-            base_c: JsString::new("C"),
-            base_g: JsString::new("G"),
-            base_t: JsString::new("T"),
-            base_n: JsString::new("N"),
-            base_dot: JsString::new("."),
+            buffers: RefCell::new(buffers),
+            base_a,
+            base_c,
+            base_g,
+            base_t,
+            base_n,
+            base_dot,
         })
     }
 
@@ -111,74 +152,77 @@ impl HeaderMap {
     }
 
     #[inline]
-    unsafe fn make_allele_string(&self, ctx: JSContextRef, allele: &[u8]) -> JSValueRef {
+    fn make_allele_string<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        allele: &[u8],
+    ) -> v8::Local<'s, v8::String> {
         if allele.len() == 1 {
-            let sref = match allele[0] {
-                b'A' => Some(self.base_a.as_raw()),
-                b'C' => Some(self.base_c.as_raw()),
-                b'G' => Some(self.base_g.as_raw()),
-                b'T' => Some(self.base_t.as_raw()),
-                b'N' => Some(self.base_n.as_raw()),
-                b'.' => Some(self.base_dot.as_raw()),
+            let g = match allele[0] {
+                b'A' => Some(&self.base_a),
+                b'C' => Some(&self.base_c),
+                b'G' => Some(&self.base_g),
+                b'T' => Some(&self.base_t),
+                b'N' => Some(&self.base_n),
+                b'.' => Some(&self.base_dot),
                 _ => None,
             };
-            if let Some(r) = sref {
-                return make_string_from_ref(ctx, r);
+            if let Some(g) = g {
+                return v8::Local::new(scope, g);
             }
         }
-        make_string(ctx, &String::from_utf8_lossy(allele))
+        v8_str(scope, &String::from_utf8_lossy(allele))
     }
 
     #[inline]
-    unsafe fn make_chrom_string(
+    fn make_chrom_string<'s>(
         &self,
-        ctx: JSContextRef,
+        scope: &mut v8::PinScope<'s, '_>,
         record: &bcf::Record,
         rid: u32,
-    ) -> Result<JSValueRef> {
+    ) -> Result<v8::Local<'s, v8::String>> {
         if let Some(cached) = self.chrom_cache.borrow().get(&rid) {
-            return Ok(make_string_from_ref(ctx, cached.as_raw()));
+            return Ok(v8::Local::new(scope, cached));
         }
         let name = record.header().rid2name(rid)?;
-        let js = JsString::new(&String::from_utf8_lossy(name));
-        let val = make_string_from_ref(ctx, js.as_raw());
-        self.chrom_cache.borrow_mut().insert(rid, js);
-        Ok(val)
+        let local = v8_str(scope, &String::from_utf8_lossy(name));
+        let global = v8::Global::new(scope, local);
+        self.chrom_cache.borrow_mut().insert(rid, global);
+        Ok(local)
     }
 
     #[inline]
-    unsafe fn make_filter_string(
+    fn make_filter_string<'s>(
         &self,
-        ctx: JSContextRef,
+        scope: &mut v8::PinScope<'s, '_>,
         record: &bcf::Record,
         id: bcf::header::Id,
-    ) -> JSValueRef {
+    ) -> v8::Local<'s, v8::String> {
         let raw_id = *id;
         if let Some(cached) = self.filter_cache.borrow().get(&raw_id) {
-            return make_string_from_ref(ctx, cached.as_raw());
+            return v8::Local::new(scope, cached);
         }
         let name = record.header().id_to_name(id);
-        let js = JsString::new(&String::from_utf8_lossy(&name));
-        let val = make_string_from_ref(ctx, js.as_raw());
-        self.filter_cache.borrow_mut().insert(raw_id, js);
-        val
+        let local = v8_str(scope, &String::from_utf8_lossy(&name));
+        let global = v8::Global::new(scope, local);
+        self.filter_cache.borrow_mut().insert(raw_id, global);
+        local
     }
-
 }
 
-/// Pointers stored in a JS `Variant` object's private slot.
+/// Pointers stored in a JS `Variant` object's internal slot.
 ///
 /// For the engine's global `variant`, `owned` is `false` and `record` is bound per evaluation.
 /// For objects created by `variant.copy()`, `owned` is `true`, `record` is a `Box::into_raw`
-/// cloned `bcf::Record`, `header_map` is null, and `variant_finalize` frees both on GC.
+/// cloned `bcf::Record`, `header_map` is null, and a guaranteed weak finalizer frees both on GC
+/// or isolate disposal.
 pub(crate) struct VariantRef {
     pub(crate) record: *mut bcf::Record,
     pub(crate) header_map: *const HeaderMap,
     pub(crate) owned: bool,
 }
 
-unsafe extern "C" fn variant_finalize(object: JSObjectRef) {
-    let raw = sys::JSObjectGetPrivate(object) as *mut VariantRef;
+unsafe fn free_owned_variant(raw: *mut VariantRef) {
     if !raw.is_null() && (*raw).owned {
         if !(*raw).record.is_null() {
             drop(Box::from_raw((*raw).record));
@@ -189,25 +233,23 @@ unsafe extern "C" fn variant_finalize(object: JSObjectRef) {
 
 #[inline]
 unsafe fn get_variant<'a>(
-    ctx: JSContextRef,
-    obj: JSObjectRef,
-    exception: *mut JSValueRef,
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
 ) -> Option<(&'a bcf::Record, Option<&'a HeaderMap>)> {
-    let Some(raw) = private_of_class::<VariantRef>(ctx, obj, VARIANT_CLASS.get()) else {
+    let Some(raw) = get_internal_ptr::<VariantRef>(scope, obj, variant_tag()) else {
         throw_error(
-            ctx,
-            exception,
+            scope,
             "Variant method called on an object that is not a Variant",
         );
         return None;
     };
+    if raw.is_null() {
+        throw_error(scope, "variant is only valid during expression evaluation");
+        return None;
+    }
     let vref = &*raw;
     if vref.record.is_null() || (!vref.owned && vref.header_map.is_null()) {
-        throw_error(
-            ctx,
-            exception,
-            "variant is only valid during expression evaluation",
-        );
+        throw_error(scope, "variant is only valid during expression evaluation");
         return None;
     }
     let hm = if vref.header_map.is_null() {
@@ -220,25 +262,23 @@ unsafe fn get_variant<'a>(
 
 #[inline]
 unsafe fn get_variant_mut<'a>(
-    ctx: JSContextRef,
-    obj: JSObjectRef,
-    exception: *mut JSValueRef,
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
 ) -> Option<&'a mut bcf::Record> {
-    let Some(raw) = private_of_class::<VariantRef>(ctx, obj, VARIANT_CLASS.get()) else {
+    let Some(raw) = get_internal_ptr::<VariantRef>(scope, obj, variant_tag()) else {
         throw_error(
-            ctx,
-            exception,
+            scope,
             "Variant method called on an object that is not a Variant",
         );
         return None;
     };
+    if raw.is_null() {
+        throw_error(scope, "variant is only valid during expression evaluation");
+        return None;
+    }
     let vref = &mut *raw;
     if vref.record.is_null() {
-        throw_error(
-            ctx,
-            exception,
-            "variant is only valid during expression evaluation",
-        );
+        throw_error(scope, "variant is only valid during expression evaluation");
         return None;
     }
     Some(&mut *vref.record)
@@ -270,187 +310,174 @@ fn format_record_to_string(record: &bcf::Record) -> String {
 // Property getters & setters
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn variant_get_chrom(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
-        return make_undefined(ctx);
+fn variant_get_chrom(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, header_map)) = (unsafe { get_variant(scope, args.holder()) }) else {
+        return;
     };
     match record.rid() {
         Some(rid) => match header_map {
-            Some(hm) => match hm.make_chrom_string(ctx, record, rid) {
-                Ok(v) => v,
-                Err(e) => throw_error(ctx, exception, &e.to_string()),
+            Some(hm) => match hm.make_chrom_string(scope, record, rid) {
+                Ok(v) => rv.set(v.into()),
+                Err(e) => throw_error(scope, &e.to_string()),
             },
             None => match record.header().rid2name(rid) {
-                Ok(name) => make_string(ctx, &String::from_utf8_lossy(name)),
-                Err(e) => throw_error(ctx, exception, &e.to_string()),
+                Ok(name) => rv.set(v8_str(scope, &String::from_utf8_lossy(name)).into()),
+                Err(e) => throw_error(scope, &e.to_string()),
             },
         },
-        None => make_string(ctx, ""),
+        None => rv.set(v8_str(scope, "").into()),
     }
 }
 
-unsafe extern "C" fn variant_get_qual(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, _)) = get_variant(ctx, object, exception) else {
-        return make_undefined(ctx);
+fn variant_get_qual(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, _)) = (unsafe { get_variant(scope, args.holder()) }) else {
+        return;
     };
-    make_number(ctx, record.qual() as f64)
+    rv.set_double(record.qual() as f64);
 }
 
-unsafe extern "C" fn variant_set_qual(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    value: JSValueRef,
-    exception: *mut JSValueRef,
-) -> bool {
-    let Some(record) = get_variant_mut(ctx, object, exception) else {
-        return false;
+fn variant_set_qual(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    value: v8::Local<'_, v8::Value>,
+    args: v8::PropertyCallbackArguments,
+    _rv: v8::ReturnValue<()>,
+) {
+    let Some(record) = (unsafe { get_variant_mut(scope, args.holder()) }) else {
+        return;
     };
-    match value_to_number(ctx, value) {
-        Ok(n) => {
-            record.set_qual(n as f32);
-            true
-        }
-        Err(e) => {
-            throw_error(ctx, exception, &e.message);
-            false
-        }
+    match value_to_number(scope, value) {
+        Ok(n) => record.set_qual(n as f32),
+        Err(e) => throw_error(scope, &e.message),
     }
 }
 
-unsafe extern "C" fn variant_get_pos(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, _)) = get_variant(ctx, object, exception) else {
-        return make_undefined(ctx);
+fn variant_get_pos(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, _)) = (unsafe { get_variant(scope, args.holder()) }) else {
+        return;
     };
-    make_number(ctx, record.pos() as f64)
+    rv.set_double(record.pos() as f64);
 }
 
-unsafe extern "C" fn variant_set_pos(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    value: JSValueRef,
-    exception: *mut JSValueRef,
-) -> bool {
-    let Some(record) = get_variant_mut(ctx, object, exception) else {
-        return false;
+fn variant_set_pos(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    value: v8::Local<'_, v8::Value>,
+    args: v8::PropertyCallbackArguments,
+    _rv: v8::ReturnValue<()>,
+) {
+    let Some(record) = (unsafe { get_variant_mut(scope, args.holder()) }) else {
+        return;
     };
-    match value_to_number(ctx, value) {
-        Ok(n) => {
-            record.set_pos(n as i64);
-            true
-        }
-        Err(e) => {
-            throw_error(ctx, exception, &e.message);
-            false
-        }
+    match value_to_number(scope, value) {
+        Ok(n) => record.set_pos(n as i64),
+        Err(e) => throw_error(scope, &e.message),
     }
 }
 
-unsafe extern "C" fn variant_get_stop(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, _)) = get_variant(ctx, object, exception) else {
-        return make_undefined(ctx);
+fn variant_get_stop(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, _)) = (unsafe { get_variant(scope, args.holder()) }) else {
+        return;
     };
-    make_number(ctx, record.end() as f64)
+    rv.set_double(record.end() as f64);
 }
 
-unsafe extern "C" fn variant_get_id(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
-        return make_undefined(ctx);
+fn variant_get_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, header_map)) = (unsafe { get_variant(scope, args.holder()) }) else {
+        return;
     };
     let id = record.id();
     if id.as_slice() == b"." {
         if let Some(hm) = header_map {
-            return make_string_from_ref(ctx, hm.base_dot.as_raw());
+            let s = v8::Local::new(scope, &hm.base_dot);
+            rv.set(s.into());
+            return;
         }
     }
-    make_string(ctx, &String::from_utf8_lossy(&id))
+    rv.set(v8_str(scope, &String::from_utf8_lossy(&id)).into());
 }
 
-unsafe extern "C" fn variant_set_id(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    value: JSValueRef,
-    exception: *mut JSValueRef,
-) -> bool {
-    let Some(record) = get_variant_mut(ctx, object, exception) else {
-        return false;
+fn variant_set_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    value: v8::Local<'_, v8::Value>,
+    args: v8::PropertyCallbackArguments,
+    _rv: v8::ReturnValue<()>,
+) {
+    let Some(record) = (unsafe { get_variant_mut(scope, args.holder()) }) else {
+        return;
     };
-    match value_to_string(ctx, value) {
-        Ok(s) => match record.set_id(s.as_bytes()) {
-            Ok(_) => true,
-            Err(e) => {
-                throw_error(ctx, exception, &e.to_string());
-                false
+    match value_to_string(scope, value) {
+        Ok(s) => {
+            if let Err(e) = record.set_id(s.as_bytes()) {
+                throw_error(scope, &e.to_string());
             }
-        },
-        Err(e) => {
-            throw_error(ctx, exception, &e.message);
-            false
         }
+        Err(e) => throw_error(scope, &e.message),
     }
 }
 
-unsafe extern "C" fn variant_get_ref(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
-        return make_undefined(ctx);
+fn variant_get_ref(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, header_map)) = (unsafe { get_variant(scope, args.holder()) }) else {
+        return;
     };
     let alleles = record.alleles();
     if alleles.is_empty() {
-        return make_string(ctx, "");
+        rv.set(v8_str(scope, "").into());
+        return;
     }
-    match header_map {
-        Some(hm) => hm.make_allele_string(ctx, alleles[0]),
-        None => make_string(ctx, &String::from_utf8_lossy(alleles[0])),
-    }
+    let s = match header_map {
+        Some(hm) => hm.make_allele_string(scope, alleles[0]),
+        None => v8_str(scope, &String::from_utf8_lossy(alleles[0])),
+    };
+    rv.set(s.into());
 }
 
-unsafe extern "C" fn variant_set_ref(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    value: JSValueRef,
-    exception: *mut JSValueRef,
-) -> bool {
-    let Some(record) = get_variant_mut(ctx, object, exception) else {
-        return false;
+fn variant_set_ref(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    value: v8::Local<'_, v8::Value>,
+    args: v8::PropertyCallbackArguments,
+    _rv: v8::ReturnValue<()>,
+) {
+    let Some(record) = (unsafe { get_variant_mut(scope, args.holder()) }) else {
+        return;
     };
-    let val = match value_to_string(ctx, value) {
+    let val = match value_to_string(scope, value) {
         Ok(s) => s,
         Err(e) => {
-            throw_error(ctx, exception, &e.message);
-            return false;
+            throw_error(scope, &e.message);
+            return;
         }
     };
     let alt_alleles: Vec<Vec<u8>> = record
@@ -462,202 +489,191 @@ unsafe extern "C" fn variant_set_ref(
     let mut alleles: Vec<&[u8]> = Vec::with_capacity(1 + alt_alleles.len());
     alleles.push(val.as_bytes());
     alleles.extend(alt_alleles.iter().map(|a| a.as_slice()));
-    match record.set_alleles(&alleles) {
-        Ok(_) => true,
-        Err(e) => {
-            throw_error(ctx, exception, &e.to_string());
-            false
-        }
+    if let Err(e) = record.set_alleles(&alleles) {
+        throw_error(scope, &e.to_string());
     }
 }
 
-unsafe extern "C" fn variant_get_alt(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
-        return make_undefined(ctx);
-    };
-    let make_allele = |a: &[u8]| match header_map {
-        Some(hm) => hm.make_allele_string(ctx, a),
-        None => make_string(ctx, &String::from_utf8_lossy(a)),
+fn variant_get_alt(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, header_map)) = (unsafe { get_variant(scope, args.holder()) }) else {
+        return;
     };
     let alleles = record.alleles();
     if alleles.len() == 2 {
-        // Common biallelic fast path: stack slice of 1 element, zero Vec allocation
-        let elem = [make_allele(alleles[1])];
-        return match make_array(ctx, &elem) {
-            Ok(arr) => arr as JSValueRef,
-            Err(e) => throw_error(ctx, exception, &e.message),
+        let a = match header_map {
+            Some(hm) => hm.make_allele_string(scope, alleles[1]),
+            None => v8_str(scope, &String::from_utf8_lossy(alleles[1])),
         };
+        let arr = v8::Array::new_with_elements(scope, &[a.into()]);
+        rv.set(arr.into());
+        return;
     }
     if alleles.len() <= 1 {
-        let elem = [make_allele(b".")];
-        return match make_array(ctx, &elem) {
-            Ok(arr) => arr as JSValueRef,
-            Err(e) => throw_error(ctx, exception, &e.message),
+        let a = match header_map {
+            Some(hm) => hm.make_allele_string(scope, b"."),
+            None => v8_str(scope, "."),
         };
+        let arr = v8::Array::new_with_elements(scope, &[a.into()]);
+        rv.set(arr.into());
+        return;
     }
-    match make_array_from_iter(ctx, alleles.iter().skip(1).map(|&a| make_allele(a))) {
-        Ok(arr) => arr as JSValueRef,
-        Err(e) => throw_error(ctx, exception, &e.message),
+    let arr = v8::Array::new(scope, (alleles.len() - 1) as i32);
+    for (i, &allele) in alleles.iter().skip(1).enumerate() {
+        let a = match header_map {
+            Some(hm) => hm.make_allele_string(scope, allele),
+            None => v8_str(scope, &String::from_utf8_lossy(allele)),
+        };
+        arr.set_index(scope, i as u32, a.into());
     }
+    rv.set(arr.into());
 }
 
-unsafe extern "C" fn variant_set_alt(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    value: JSValueRef,
-    exception: *mut JSValueRef,
-) -> bool {
-    let Some(record) = get_variant_mut(ctx, object, exception) else {
-        return false;
+fn variant_set_alt(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    value: v8::Local<'_, v8::Value>,
+    args: v8::PropertyCallbackArguments,
+    _rv: v8::ReturnValue<()>,
+) {
+    let Some(record) = (unsafe { get_variant_mut(scope, args.holder()) }) else {
+        return;
     };
-    let alts = match value_to_string_vec(ctx, value) {
+    let alts = match value_to_string_vec(scope, value) {
         Ok(v) => v,
         Err(e) => {
-            throw_error(ctx, exception, &e.message);
-            return false;
+            throw_error(scope, &e.message);
+            return;
         }
     };
     let Some(ref_slice) = record.alleles().first().copied() else {
-        throw_error(
-            ctx,
-            exception,
-            "cannot set ALT on variant with no REF allele",
-        );
-        return false;
+        throw_error(scope, "cannot set ALT on variant with no REF allele");
+        return;
     };
     let ref_allele = ref_slice.to_owned();
     let mut alleles: Vec<&[u8]> = Vec::with_capacity(1 + alts.len());
     alleles.push(&ref_allele);
     alleles.extend(alts.iter().map(|a| a.as_bytes()));
-    match record.set_alleles(&alleles) {
-        Ok(_) => true,
-        Err(e) => {
-            throw_error(ctx, exception, &e.to_string());
-            false
-        }
+    if let Err(e) = record.set_alleles(&alleles) {
+        throw_error(scope, &e.to_string());
     }
 }
 
-unsafe extern "C" fn variant_get_filter(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
-        return make_undefined(ctx);
+fn variant_get_filter(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, header_map)) = (unsafe { get_variant(scope, args.holder()) }) else {
+        return;
     };
     if let Some(id) = record.filters().next() {
-        return match header_map {
-            Some(hm) => hm.make_filter_string(ctx, record, id),
-            None => make_string(ctx, &String::from_utf8_lossy(&record.header().id_to_name(id))),
+        let s = match header_map {
+            Some(hm) => hm.make_filter_string(scope, record, id),
+            None => v8_str(scope, &String::from_utf8_lossy(&record.header().id_to_name(id))),
         };
+        rv.set(s.into());
+        return;
     }
-    make_null(ctx)
+    rv.set_null();
 }
 
-unsafe extern "C" fn variant_set_filter(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    value: JSValueRef,
-    exception: *mut JSValueRef,
-) -> bool {
-    let Some(record) = get_variant_mut(ctx, object, exception) else {
-        return false;
+fn variant_set_filter(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    value: v8::Local<'_, v8::Value>,
+    args: v8::PropertyCallbackArguments,
+    _rv: v8::ReturnValue<()>,
+) {
+    let Some(record) = (unsafe { get_variant_mut(scope, args.holder()) }) else {
+        return;
     };
-    let filter = match value_to_string(ctx, value) {
+    let filter = match value_to_string(scope, value) {
         Ok(s) => s,
         Err(e) => {
-            throw_error(ctx, exception, &e.message);
-            return false;
+            throw_error(scope, &e.message);
+            return;
         }
     };
-    match record.set_filters(&[filter.as_bytes()]) {
-        Ok(_) => true,
-        Err(e) => {
-            throw_error(ctx, exception, &e.to_string());
-            false
-        }
+    if let Err(e) = record.set_filters(&[filter.as_bytes()]) {
+        throw_error(scope, &e.to_string());
     }
 }
 
-unsafe extern "C" fn variant_get_filters(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
-        return make_undefined(ctx);
+fn variant_get_filters(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, header_map)) = (unsafe { get_variant(scope, args.holder()) }) else {
+        return;
     };
-    match make_array_from_iter(
-        ctx,
-        record.filters().map(|id| match header_map {
-            Some(hm) => hm.make_filter_string(ctx, record, id),
-            None => make_string(ctx, &String::from_utf8_lossy(&record.header().id_to_name(id))),
-        }),
-    ) {
-        Ok(arr) => arr as JSValueRef,
-        Err(e) => throw_error(ctx, exception, &e.message),
+    let filters: Vec<_> = record.filters().collect();
+    let arr = v8::Array::new(scope, filters.len() as i32);
+    for (i, id) in filters.into_iter().enumerate() {
+        let s = match header_map {
+            Some(hm) => hm.make_filter_string(scope, record, id),
+            None => v8_str(scope, &String::from_utf8_lossy(&record.header().id_to_name(id))),
+        };
+        arr.set_index(scope, i as u32, s.into());
     }
+    rv.set(arr.into());
 }
 
-unsafe extern "C" fn variant_set_filters(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    value: JSValueRef,
-    exception: *mut JSValueRef,
-) -> bool {
-    let Some(record) = get_variant_mut(ctx, object, exception) else {
-        return false;
+fn variant_set_filters(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    value: v8::Local<'_, v8::Value>,
+    args: v8::PropertyCallbackArguments,
+    _rv: v8::ReturnValue<()>,
+) {
+    let Some(record) = (unsafe { get_variant_mut(scope, args.holder()) }) else {
+        return;
     };
-    let filters: Vec<String> = if sys::JSValueIsArray(ctx, value) {
-        match value_to_string_vec(ctx, value) {
+    let filters: Vec<String> = if value.is_array() {
+        match value_to_string_vec(scope, value) {
             Ok(v) => v,
             Err(e) => {
-                throw_error(ctx, exception, &e.message);
-                return false;
+                throw_error(scope, &e.message);
+                return;
             }
         }
     } else {
-        match value_to_string(ctx, value) {
+        match value_to_string(scope, value) {
             Ok(s) => vec![s],
             Err(e) => {
-                throw_error(ctx, exception, &e.message);
-                return false;
+                throw_error(scope, &e.message);
+                return;
             }
         }
     };
     let bytes: Vec<&[u8]> = filters.iter().map(|s| s.as_bytes()).collect();
-    match record.set_filters(&bytes) {
-        Ok(_) => true,
-        Err(e) => {
-            throw_error(ctx, exception, &e.to_string());
-            false
-        }
+    if let Err(e) = record.set_filters(&bytes) {
+        throw_error(scope, &e.to_string());
     }
 }
 
-unsafe extern "C" fn variant_get_genotypes(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    _property_name: JSStringRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, header_map)) = get_variant(ctx, object, exception) else {
-        return make_undefined(ctx);
+fn variant_get_genotypes(
+    scope: &mut v8::PinScope<'_, '_>,
+    _key: v8::Local<'_, v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, header_map)) = (unsafe { get_variant(scope, args.holder()) }) else {
+        return;
     };
-    match header_map {
-        Some(hm) => FormatBuffers::get_genotypes(&hm.buffers, ctx, record, exception),
-        None => standalone_genotypes(ctx, record, exception),
+    let val = match header_map {
+        Some(hm) => unsafe { FormatBuffers::get_genotypes(&hm.buffers, scope, record) },
+        None => standalone_genotypes(scope, record),
+    };
+    if let Some(v) = val {
+        rv.set(v);
     }
 }
 
@@ -665,32 +681,29 @@ unsafe extern "C" fn variant_get_genotypes(
 // INFO & FORMAT helpers
 // ---------------------------------------------------------------------------
 
-unsafe fn handle_string_info(
-    ctx: JSContextRef,
+fn handle_string_info<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     v: Option<BufferBacked<'_, Vec<&[u8]>, Buffer>>,
     num: TagLength,
     index: Option<usize>,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
+) -> v8::Local<'s, v8::Value> {
     match v {
         Some(v) => match (num, index) {
-            (TagLength::Fixed(1), None) => make_string(ctx, &String::from_utf8_lossy(v[0])),
+            (TagLength::Fixed(1), None) => v8_str(scope, &String::from_utf8_lossy(v[0])).into(),
             (_, Some(i)) => match v.get(i) {
-                Some(s) => make_string(ctx, &String::from_utf8_lossy(s)),
-                None => make_null(ctx),
+                Some(s) => v8_str(scope, &String::from_utf8_lossy(s)).into(),
+                None => v8::null(scope).into(),
             },
             _ => {
-                match make_array_from_iter(
-                    ctx,
-                    v.iter()
-                        .map(|s| make_string(ctx, &String::from_utf8_lossy(s))),
-                ) {
-                    Ok(arr) => arr as JSValueRef,
-                    Err(e) => throw_error(ctx, exception, &e.message),
+                let arr = v8::Array::new(scope, v.len() as i32);
+                for (i, s) in v.iter().enumerate() {
+                    let js_s = v8_str(scope, &String::from_utf8_lossy(s));
+                    arr.set_index(scope, i as u32, js_s.into());
                 }
+                arr.into()
             }
         },
-        None => make_null(ctx),
+        None => v8::null(scope).into(),
     }
 }
 
@@ -712,63 +725,66 @@ fn with_c_tag<R>(tag: &str, f: impl FnOnce(*const c_char) -> R) -> R {
 // Methods
 // ---------------------------------------------------------------------------
 
-unsafe extern "C" fn variant_info(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    argument_count: usize,
-    arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, header_map)) = get_variant(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn variant_info(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, header_map)) = (unsafe { get_variant(scope, args.this()) }) else {
+        return;
     };
-    if argument_count < 1 {
-        return throw_error(ctx, exception, "variant.info requires a field name");
+    if args.length() < 1 {
+        throw_error(scope, "variant.info requires a field name");
+        return;
     }
-    let args = std::slice::from_raw_parts(arguments, argument_count);
-    let index = if argument_count >= 2
-        && !sys::JSValueIsUndefined(ctx, args[1])
-        && !sys::JSValueIsNull(ctx, args[1])
-    {
-        match value_to_number(ctx, args[1]) {
+    let index = if args.length() >= 2 && !args.get(1).is_null_or_undefined() {
+        match value_to_number(scope, args.get(1)) {
             Ok(n) if n.is_finite() && n >= 0.0 => Some(n as usize),
             Ok(n) => {
-                return throw_error(
-                    ctx,
-                    exception,
-                    &format!("invalid index {} in variant.info", n),
-                )
+                throw_error(scope, &format!("invalid index {} in variant.info", n));
+                return;
             }
-            Err(e) => return throw_error(ctx, exception, &e.message),
+            Err(e) => {
+                throw_error(scope, &e.message);
+                return;
+            }
         }
     } else {
         None
     };
 
-    let res = with_value_utf8(ctx, args[0], |key| {
-        let info_type_res = match header_map {
-            Some(hm) => hm.info_type(record, key),
-            None => record.header().info_type(key.as_bytes()),
-        };
-        let (typ, num) = match info_type_res {
-            Ok(t) => t,
-            Err(e) => {
-                error!("info tag '{}' not found in VCF", key);
-                return throw_error(ctx, exception, &e.to_string());
-            }
-        };
+    let key = match value_to_string(scope, args.get(0)) {
+        Ok(k) => k,
+        Err(e) => {
+            throw_error(scope, &e.message);
+            return;
+        }
+    };
 
-        let mut local_buf = InfoRawBuffer::new();
-        let mut hm_buf_guard = header_map.map(|hm| hm.info_buf.borrow_mut());
-        let buf: &mut InfoRawBuffer = match hm_buf_guard.as_deref_mut() {
-            Some(b) => b,
-            None => &mut local_buf,
-        };
+    let info_type_res = match header_map {
+        Some(hm) => hm.info_type(record, &key),
+        None => record.header().info_type(key.as_bytes()),
+    };
+    let (typ, num) = match info_type_res {
+        Ok(t) => t,
+        Err(e) => {
+            error!("info tag '{}' not found in VCF", key);
+            throw_error(scope, &e.to_string());
+            return;
+        }
+    };
 
-        match typ {
-            TagType::Integer => {
-                let n = with_c_tag(key, |ctag| {
+    let mut local_buf = InfoRawBuffer::new();
+    let mut hm_buf_guard = header_map.map(|hm| hm.info_buf.borrow_mut());
+    let buf: &mut InfoRawBuffer = match hm_buf_guard.as_deref_mut() {
+        Some(b) => b,
+        None => &mut local_buf,
+    };
+
+    match typ {
+        TagType::Integer => {
+            let n = unsafe {
+                with_c_tag(&key, |ctag| {
                     rust_htslib::htslib::bcf_get_info_values(
                         record.header().as_ptr(),
                         record.inner() as *const _ as *mut _,
@@ -777,31 +793,32 @@ unsafe extern "C" fn variant_info(
                         &mut buf.ndst,
                         rust_htslib::htslib::BCF_HT_INT as i32,
                     )
-                });
-                if n <= 0 {
-                    return make_null(ctx);
-                }
-                let slice = std::slice::from_raw_parts(buf.dst as *const i32, n as usize);
-                match (num, index) {
-                    (TagLength::Fixed(1), None) => make_number(ctx, slice[0] as f64),
-                    (_, Some(i)) => match slice.get(i) {
-                        Some(&val) => make_number(ctx, val as f64),
-                        None => make_null(ctx),
-                    },
-                    _ => {
-                        let elems: Vec<JSValueRef> = slice
-                            .iter()
-                            .map(|&val| make_number(ctx, val as f64))
-                            .collect();
-                        match make_array(ctx, &elems) {
-                            Ok(arr) => arr as JSValueRef,
-                            Err(e) => throw_error(ctx, exception, &e.message),
-                        }
+                })
+            };
+            if n <= 0 {
+                rv.set_null();
+                return;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(buf.dst as *const i32, n as usize) };
+            match (num, index) {
+                (TagLength::Fixed(1), None) => rv.set_int32(slice[0]),
+                (_, Some(i)) => match slice.get(i) {
+                    Some(&val) => rv.set_int32(val),
+                    None => rv.set_null(),
+                },
+                _ => {
+                    let arr = v8::Array::new(scope, slice.len() as i32);
+                    for (i, &val) in slice.iter().enumerate() {
+                        let v = v8::Integer::new(scope, val);
+                        arr.set_index(scope, i as u32, v.into());
                     }
+                    rv.set(arr.into());
                 }
             }
-            TagType::Float => {
-                let n = with_c_tag(key, |ctag| {
+        }
+        TagType::Float => {
+            let n = unsafe {
+                with_c_tag(&key, |ctag| {
                     rust_htslib::htslib::bcf_get_info_values(
                         record.header().as_ptr(),
                         record.inner() as *const _ as *mut _,
@@ -810,32 +827,33 @@ unsafe extern "C" fn variant_info(
                         &mut buf.ndst,
                         rust_htslib::htslib::BCF_HT_REAL as i32,
                     )
-                });
-                if n <= 0 {
-                    return make_null(ctx);
-                }
-                let slice = std::slice::from_raw_parts(buf.dst as *const f32, n as usize);
-                match (num, index) {
-                    (TagLength::Fixed(1), None) => make_number(ctx, f64::from(slice[0])),
-                    (_, Some(i)) => match slice.get(i) {
-                        Some(&val) => make_number(ctx, f64::from(val)),
-                        None => make_null(ctx),
-                    },
-                    _ => {
-                        let elems: Vec<JSValueRef> = slice
-                            .iter()
-                            .map(|&val| make_number(ctx, f64::from(val)))
-                            .collect();
-                        match make_array(ctx, &elems) {
-                            Ok(arr) => arr as JSValueRef,
-                            Err(e) => throw_error(ctx, exception, &e.message),
-                        }
+                })
+            };
+            if n <= 0 {
+                rv.set_null();
+                return;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(buf.dst as *const f32, n as usize) };
+            match (num, index) {
+                (TagLength::Fixed(1), None) => rv.set_double(f64::from(slice[0])),
+                (_, Some(i)) => match slice.get(i) {
+                    Some(&val) => rv.set_double(f64::from(val)),
+                    None => rv.set_null(),
+                },
+                _ => {
+                    let arr = v8::Array::new(scope, slice.len() as i32);
+                    for (i, &val) in slice.iter().enumerate() {
+                        let v = v8::Number::new(scope, f64::from(val));
+                        arr.set_index(scope, i as u32, v.into());
                     }
+                    rv.set(arr.into());
                 }
             }
-            TagType::Flag => {
-                let mut ndst: i32 = 0;
-                let n = with_c_tag(key, |ctag| {
+        }
+        TagType::Flag => {
+            let mut ndst: i32 = 0;
+            let n = unsafe {
+                with_c_tag(&key, |ctag| {
                     rust_htslib::htslib::bcf_get_info_values(
                         record.header().as_ptr(),
                         record.inner() as *const _ as *mut _,
@@ -844,156 +862,160 @@ unsafe extern "C" fn variant_info(
                         &mut ndst,
                         rust_htslib::htslib::BCF_HT_FLAG as i32,
                     )
-                });
-                make_bool(ctx, n > 0)
-            }
-            TagType::String => {
-                let b = Buffer::new();
-                let info = record.info_shared_buffer(key.as_bytes(), b);
-                match info.string() {
-                    Ok(v) => handle_string_info(ctx, v, num, index, exception),
-                    Err(e) => throw_error(ctx, exception, &e.to_string()),
-                }
+                })
+            };
+            rv.set_bool(n > 0);
+        }
+        TagType::String => {
+            let b = Buffer::new();
+            let info = record.info_shared_buffer(key.as_bytes(), b);
+            match info.string() {
+                Ok(v) => rv.set(handle_string_info(scope, v, num, index)),
+                Err(e) => throw_error(scope, &e.to_string()),
             }
         }
-    });
-
-    match res {
-        Ok(v) => v,
-        Err(e) => throw_error(ctx, exception, &e.message),
     }
 }
 
-unsafe extern "C" fn variant_format(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    argument_count: usize,
-    arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, header_map)) = get_variant(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn variant_format(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, header_map)) = (unsafe { get_variant(scope, args.this()) }) else {
+        return;
     };
-    if argument_count < 1 {
-        return throw_error(ctx, exception, "variant.format requires a field name");
+    if args.length() < 1 {
+        throw_error(scope, "variant.format requires a field name");
+        return;
     }
-    let res = with_value_utf8(ctx, *arguments, |format_name| {
-        if let Some(hm) = header_map {
-            if let Some(val) = FormatBuffers::get_numeric_format(
-                &hm.buffers,
-                ctx,
-                record,
-                format_name,
-                exception,
-            ) {
-                return val;
-            }
+    let format_name = match value_to_string(scope, args.get(0)) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_error(scope, &e.message);
+            return;
         }
-        let fmt_type_res = match header_map {
-            Some(hm) => hm.format_type(record, format_name),
-            None => record.header().format_type(format_name.as_bytes()),
-        };
-        let (typ, num) = match fmt_type_res {
-            Ok(t) => t,
-            Err(e) => return throw_error(ctx, exception, &e.to_string()),
-        };
-        if header_map.is_none()
-            && matches!(typ, TagType::Integer | TagType::Float)
-            && format_name != "GT"
+    };
+
+    if let Some(hm) = header_map {
+        match unsafe { FormatBuffers::get_numeric_format(&hm.buffers, scope, record, &format_name) }
         {
-            return standalone_numeric_format(ctx, record, format_name, typ, num, exception);
+            Ok(Some(val)) => {
+                rv.set(val);
+                return;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                throw_error(scope, &e.message);
+                return;
+            }
         }
-        let fmt = record.format(format_name.as_bytes());
-        match typ {
-            TagType::String => match fmt.string() {
-                Ok(v) => {
-                    match make_array_from_iter(
-                        ctx,
-                        v.iter()
-                            .map(|vals| make_string(ctx, &String::from_utf8_lossy(vals))),
-                    ) {
-                        Ok(arr) => arr as JSValueRef,
-                        Err(e) => throw_error(ctx, exception, &e.message),
-                    }
-                }
-                Err(_) => {
-                    if log_enabled!(Level::Debug) {
-                        debug!("format tag {} not found", format_name);
-                    }
-                    make_null(ctx)
-                }
-            },
-            TagType::Flag => throw_error(ctx, exception, "unsupported Flag FORMAT type"),
-            _ => throw_error(
-                ctx,
-                exception,
-                &format!("format tag '{}' not available", format_name),
-            ),
-        }
-    });
+    }
 
-    match res {
-        Ok(v) => v,
-        Err(e) => throw_error(ctx, exception, &e.message),
+    let fmt_type_res = match header_map {
+        Some(hm) => hm.format_type(record, &format_name),
+        None => record.header().format_type(format_name.as_bytes()),
+    };
+    let (typ, num) = match fmt_type_res {
+        Ok(t) => t,
+        Err(e) => {
+            throw_error(scope, &e.to_string());
+            return;
+        }
+    };
+    if header_map.is_none()
+        && matches!(typ, TagType::Integer | TagType::Float)
+        && format_name != "GT"
+    {
+        rv.set(standalone_numeric_format(
+            scope,
+            record,
+            &format_name,
+            typ,
+            num,
+        ));
+        return;
+    }
+    let fmt = record.format(format_name.as_bytes());
+    match typ {
+        TagType::String => match fmt.string() {
+            Ok(v) => {
+                let arr = v8::Array::new(scope, v.len() as i32);
+                for (i, vals) in v.iter().enumerate() {
+                    let s = v8_str(scope, &String::from_utf8_lossy(vals));
+                    arr.set_index(scope, i as u32, s.into());
+                }
+                rv.set(arr.into());
+            }
+            Err(_) => {
+                if log_enabled!(Level::Debug) {
+                    debug!("format tag {} not found", format_name);
+                }
+                rv.set_null();
+            }
+        },
+        TagType::Flag => throw_error(scope, "unsupported Flag FORMAT type"),
+        _ => throw_error(scope, &format!("format tag '{}' not available", format_name)),
     }
 }
 
-unsafe extern "C" fn variant_sample(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    argument_count: usize,
-    arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, header_map)) = get_variant(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn variant_sample(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, header_map)) = (unsafe { get_variant(scope, args.this()) }) else {
+        return;
     };
-    if argument_count < 1 {
-        return throw_error(ctx, exception, "variant.sample requires a sample name");
+    if args.length() < 1 {
+        throw_error(scope, "variant.sample requires a sample name");
+        return;
     }
-    match with_value_utf8(ctx, *arguments, |sample_name| match header_map {
-        Some(hm) => FormatBuffers::get_sample(&hm.buffers, ctx, record, sample_name, exception),
-        None => standalone_sample(ctx, record, sample_name, exception),
-    }) {
-        Ok(v) => v,
-        Err(e) => throw_error(ctx, exception, &e.message),
+    let sample_name = match value_to_string(scope, args.get(0)) {
+        Ok(s) => s,
+        Err(e) => {
+            throw_error(scope, &e.message);
+            return;
+        }
+    };
+    let val = match header_map {
+        Some(hm) => unsafe { FormatBuffers::get_sample(&hm.buffers, scope, record, &sample_name) },
+        None => standalone_sample(scope, record, &sample_name),
+    };
+    if let Some(v) = val {
+        rv.set(v);
     }
 }
 
-unsafe extern "C" fn variant_samples(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    argument_count: usize,
-    arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, header_map)) = get_variant(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn variant_samples(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, header_map)) = (unsafe { get_variant(scope, args.this()) }) else {
+        return;
     };
-    let fields = if argument_count >= 1 {
-        Some(*arguments)
+    let fields = if args.length() >= 1 {
+        Some(args.get(0))
     } else {
         None
     };
-    match header_map {
-        Some(hm) => FormatBuffers::get_samples(&hm.buffers, ctx, record, fields, exception),
-        None => standalone_samples(ctx, record, fields, exception),
+    let val = match header_map {
+        Some(hm) => unsafe { FormatBuffers::get_samples(&hm.buffers, scope, record, fields) },
+        None => standalone_samples(scope, record, fields),
+    };
+    if let Some(v) = val {
+        rv.set(v);
     }
 }
 
-unsafe extern "C" fn variant_copy(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    _argument_count: usize,
-    _arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, _)) = get_variant(ctx, this_object, exception) else {
-        return make_undefined(ctx);
+fn variant_copy(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, _)) = (unsafe { get_variant(scope, args.this()) }) else {
+        return;
     };
     let cloned = Box::into_raw(Box::new(record.clone()));
     let vref = Box::into_raw(Box::new(VariantRef {
@@ -1001,153 +1023,88 @@ unsafe extern "C" fn variant_copy(
         header_map: ptr::null(),
         owned: true,
     }));
-    sys::JSObjectMake(ctx, VARIANT_CLASS.get(), vref as *mut c_void) as JSValueRef
-}
-
-unsafe extern "C" fn variant_to_string(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    this_object: JSObjectRef,
-    _argument_count: usize,
-    _arguments: *const JSValueRef,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    let Some((record, _)) = get_variant(ctx, this_object, exception) else {
-        return make_undefined(ctx);
-    };
-    make_string(ctx, &format_record_to_string(record))
-}
-
-unsafe extern "C" fn variant_convert_to_type(
-    ctx: JSContextRef,
-    object: JSObjectRef,
-    js_type: JSType,
-    exception: *mut JSValueRef,
-) -> JSValueRef {
-    if js_type == JSType::String {
-        let Some((record, _)) = get_variant(ctx, object, exception) else {
-            return make_undefined(ctx);
-        };
-        return make_string(ctx, &format_record_to_string(record));
+    let obj = create_variant_object(scope, vref);
+    let weak = v8::Weak::with_guaranteed_finalizer(
+        scope,
+        obj,
+        Box::new(move || unsafe {
+            free_owned_variant(vref);
+        }),
+    );
+    if let Some(slot) = scope.get_slot::<OwnedVariantsSlot>() {
+        unsafe {
+            (*slot.0).push(weak);
+        }
     }
-    ptr::null()
+    rv.set(obj.into());
 }
 
-static VARIANT_STATIC_VALUES: &[JSStaticValue] = &[
-    JSStaticValue {
-        name: c"chrom".as_ptr(),
-        get_property: Some(variant_get_chrom),
-        set_property: None,
-        attributes: kJSPropertyAttributeReadOnly,
-    },
-    JSStaticValue {
-        name: c"qual".as_ptr(),
-        get_property: Some(variant_get_qual),
-        set_property: Some(variant_set_qual),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticValue {
-        name: c"start".as_ptr(),
-        get_property: Some(variant_get_pos),
-        set_property: None,
-        attributes: kJSPropertyAttributeReadOnly,
-    },
-    JSStaticValue {
-        name: c"stop".as_ptr(),
-        get_property: Some(variant_get_stop),
-        set_property: None,
-        attributes: kJSPropertyAttributeReadOnly,
-    },
-    JSStaticValue {
-        name: c"pos".as_ptr(),
-        get_property: Some(variant_get_pos),
-        set_property: Some(variant_set_pos),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticValue {
-        name: c"id".as_ptr(),
-        get_property: Some(variant_get_id),
-        set_property: Some(variant_set_id),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticValue {
-        name: c"REF".as_ptr(),
-        get_property: Some(variant_get_ref),
-        set_property: Some(variant_set_ref),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticValue {
-        name: c"ALT".as_ptr(),
-        get_property: Some(variant_get_alt),
-        set_property: Some(variant_set_alt),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticValue {
-        name: c"FILTER".as_ptr(),
-        get_property: Some(variant_get_filter),
-        set_property: Some(variant_set_filter),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticValue {
-        name: c"filters".as_ptr(),
-        get_property: Some(variant_get_filters),
-        set_property: Some(variant_set_filters),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticValue {
-        name: c"genotypes".as_ptr(),
-        get_property: Some(variant_get_genotypes),
-        set_property: None,
-        attributes: kJSPropertyAttributeReadOnly,
-    },
-    JSStaticValue::EMPTY,
-];
+fn variant_to_string(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some((record, _)) = (unsafe { get_variant(scope, args.this()) }) else {
+        return;
+    };
+    rv.set(v8_str(scope, &format_record_to_string(record)).into());
+}
 
-static VARIANT_STATIC_FUNCTIONS: &[JSStaticFunction] = &[
-    JSStaticFunction {
-        name: c"info".as_ptr(),
-        call_as_function: Some(variant_info),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticFunction {
-        name: c"format".as_ptr(),
-        call_as_function: Some(variant_format),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticFunction {
-        name: c"sample".as_ptr(),
-        call_as_function: Some(variant_sample),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticFunction {
-        name: c"samples".as_ptr(),
-        call_as_function: Some(variant_samples),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticFunction {
-        name: c"copy".as_ptr(),
-        call_as_function: Some(variant_copy),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticFunction {
-        name: c"toString".as_ptr(),
-        call_as_function: Some(variant_to_string),
-        attributes: kJSPropertyAttributeNone,
-    },
-    JSStaticFunction::EMPTY,
-];
+pub(crate) fn create_variant_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    vref: *mut VariantRef,
+) -> v8::Local<'s, v8::Object> {
+    let tmpl = v8::ObjectTemplate::new(scope);
+    tmpl.set_internal_field_count(2);
 
-static VARIANT_CLASS: LazyClass = LazyClass::new(|| JSClassDefinition {
-    class_name: c"Variant".as_ptr(),
-    static_values: VARIANT_STATIC_VALUES.as_ptr(),
-    static_functions: VARIANT_STATIC_FUNCTIONS.as_ptr(),
-    finalize: Some(variant_finalize),
-    convert_to_type: Some(variant_convert_to_type),
-    ..Default::default()
-});
+    macro_rules! add_ro {
+        ($name:expr, $getter:ident) => {{
+            let k = v8_str(scope, $name);
+            tmpl.set_accessor(k.into(), $getter);
+        }};
+    }
+    macro_rules! add_rw {
+        ($name:expr, $getter:ident, $setter:ident) => {{
+            let k = v8_str(scope, $name);
+            tmpl.set_accessor_with_setter(k.into(), $getter, $setter);
+        }};
+    }
+    macro_rules! add_method {
+        ($name:expr, $cb:ident) => {{
+            let k = v8_str(scope, $name);
+            let f = v8::FunctionTemplate::new(scope, $cb);
+            tmpl.set(k.into(), f.into());
+        }};
+    }
 
-pub(crate) fn create_variant_class() -> JsClass {
-    unsafe { JsClass::retained(VARIANT_CLASS.get()) }
+    // Read-only properties
+    add_ro!("chrom", variant_get_chrom);
+    add_ro!("start", variant_get_pos);
+    add_ro!("stop", variant_get_stop);
+    add_ro!("genotypes", variant_get_genotypes);
+
+    // Read-write properties
+    add_rw!("qual", variant_get_qual, variant_set_qual);
+    add_rw!("pos", variant_get_pos, variant_set_pos);
+    add_rw!("id", variant_get_id, variant_set_id);
+    add_rw!("REF", variant_get_ref, variant_set_ref);
+    add_rw!("ALT", variant_get_alt, variant_set_alt);
+    add_rw!("FILTER", variant_get_filter, variant_set_filter);
+    add_rw!("filters", variant_get_filters, variant_set_filters);
+
+    // Methods
+    add_method!("info", variant_info);
+    add_method!("format", variant_format);
+    add_method!("sample", variant_sample);
+    add_method!("samples", variant_samples);
+    add_method!("copy", variant_copy);
+    add_method!("toString", variant_to_string);
+
+    let obj = tmpl
+        .new_instance(scope)
+        .expect("failed to instantiate Variant object");
+    set_internal_ptr(scope, obj, variant_tag(), vref as *mut c_void);
+    obj
 }
 
 #[cfg(test)]

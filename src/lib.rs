@@ -1,5 +1,5 @@
 //! `vcfexpress`: a fast library and CLI for evaluating JavaScript expressions on VCF/BCF records
-//! using JavaScriptCore.
+//! using V8.
 //!
 //! For embedding in Rust applications, start with [`Engine`] and [`EngineBuilder`].
 //! For file-to-file or stdin-to-stdout streaming, see [`VCFExpress`].
@@ -90,11 +90,12 @@
 mod buffers;
 mod engine;
 mod header;
+mod js;
 mod prelude;
 mod variant;
 mod vcfexpress;
 
 pub use engine::{CompiledExpr, Engine, EngineBuilder, Error, EvalOutput};
-pub use jsc::JsError;
+pub use js::JsError;
 pub use rust_htslib;
 pub use vcfexpress::{EitherWriter, VCFExpress};

@@ -2,41 +2,29 @@
 
 use std::io::Write;
 
-use jsc::{
-    sys::{self, JSContextRef, JSObjectRef, JSValueRef},
-    value_to_string, JsContext, JsResult, JsString,
-};
+use crate::js::{eval_script, v8_str, JsResult};
 
 /// `print`, `console.log`, `console.warn` and `console.error`.
 ///
 /// Output goes to stderr: stdout carries the VCF or template output when no `-o` is given,
-/// and interleaving script output there would corrupt it. Write errors (e.g. a closed pipe) are
-/// ignored: panicking inside this `extern "C"` callback would abort the process.
-unsafe extern "C" fn js_print(
-    ctx: JSContextRef,
-    _function: JSObjectRef,
-    _this_object: JSObjectRef,
-    argument_count: usize,
-    arguments: *const JSValueRef,
-    _exception: *mut JSValueRef,
-) -> JSValueRef {
-    let args = if argument_count == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(arguments, argument_count)
-    };
+/// and interleaving script output there would corrupt it.
+fn js_print(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue,
+) {
     let mut line = String::new();
-    for (i, &arg) in args.iter().enumerate() {
+    for i in 0..args.length() {
         if i > 0 {
             line.push(' ');
         }
-        if let Ok(s) = value_to_string(ctx, arg) {
-            line.push_str(&s);
+        let arg = args.get(i);
+        if let Some(s) = arg.to_string(scope) {
+            line.push_str(&s.to_rust_string_lossy(scope));
         }
     }
     line.push('\n');
     let _ = std::io::stderr().lock().write_all(line.as_bytes());
-    sys::JSValueMakeUndefined(ctx)
 }
 
 pub const JS_PRELUDE: &str = r#"
@@ -110,20 +98,20 @@ function any(fn, iterable, skipNull) {
 "#;
 
 /// Install `print`, `console.{log,warn,error}`, `pprint`, `map`, `filter`, `all`, `any`.
-pub fn install_prelude(ctx: &JsContext) -> JsResult<()> {
-    unsafe {
-        let raw = ctx.as_raw();
-        let print_name = JsString::new("print");
-        let print_fn =
-            sys::JSObjectMakeFunctionWithCallback(raw, print_name.as_raw(), Some(js_print));
-        ctx.set_global("print", print_fn as JSValueRef)?;
+pub fn install_prelude(scope: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+    let global = scope.get_current_context().global(scope);
+    let print_fn = v8::Function::new(scope, js_print).expect("failed to create print function");
+    let print_key = v8_str(scope, "print");
+    global.set(scope, print_key.into(), print_fn.into());
 
-        let console_obj = jsc::make_empty_object(raw);
-        for name in ["log", "warn", "error"] {
-            jsc::set_property(raw, console_obj, name, print_fn as JSValueRef)?;
-        }
-        ctx.set_global("console", console_obj as JSValueRef)?;
+    let console_obj = v8::Object::new(scope);
+    for name in ["log", "warn", "error"] {
+        let k = v8_str(scope, name);
+        console_obj.set(scope, k.into(), print_fn.into());
     }
-    ctx.eval(JS_PRELUDE, Some("vcfexpress:prelude.js"))?;
+    let console_key = v8_str(scope, "console");
+    global.set(scope, console_key.into(), console_obj.into());
+
+    eval_script(scope, JS_PRELUDE, Some("vcfexpress:prelude.js"))?;
     Ok(())
 }
