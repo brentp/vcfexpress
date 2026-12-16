@@ -12,19 +12,25 @@ homepage = "https://github.com/brentp/vcfexpress"
 license = "MIT"
 
 
+[features]
+default = ["cli", "static-htslib"]
+cli = ["dep:clap", "dep:env_logger", "dep:mimalloc"]
+static-htslib = ["rust-htslib/static", "rust-htslib/libdeflate"]
+
 [dependencies]
 jsc = { path = "crates/jsc" }
-rust-htslib = { version = "1.0", features = ["libdeflate", "static"] }
-clap = { version = "4.5.4", features = ["derive"] }
-env_logger = "0.11.3"
+rust-htslib = "1.0"
+clap = { version = "4.5.4", features = ["derive"], optional = true }
+env_logger = { version = "0.11.3", optional = true }
 log = "0.4.21"
 libc = "0.2"
-mimalloc = "0.1.43"
+mimalloc = { version = "0.1.43", optional = true }
 rustc-hash = "2.0.0"
 
 [[bin]]
 name = "vcfexpress"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [lib]
 name = "vcfexpress"

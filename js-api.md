@@ -103,10 +103,12 @@ Mutable during prelude execution (`-p` / `EngineBuilder::prelude_*`); read-only 
 
 ## Rust Library Embedding API
 
-Drop `vcfexpress` into any Rust project that uses `rust-htslib`:
+Drop `vcfexpress` into any Rust project that uses `rust-htslib` (also re-exported as `vcfexpress::rust_htslib`).
+
+### Filtering and Template Output
 
 ```rust
-use rust_htslib::bcf::{self, Read};
+use vcfexpress::rust_htslib::bcf::{self, Read};
 use vcfexpress::{Engine, EvalOutput};
 
 let mut reader = bcf::Reader::from_path("input.vcf")?;
@@ -116,18 +118,48 @@ let mut engine = Engine::builder(reader.header())
     .template("${variant.chrom}:${variant.pos}")
     .build()?;
 
-// Use engine.output_header() if preludes modified the header
 for record in reader.records() {
     let mut record = record?;
-    match engine.eval(&mut record)? {
-        EvalOutput::Template(line) => println!("{}", line),
-        EvalOutput::Passed => { /* write record */ }
-        EvalOutput::Filtered => {}
+    if let EvalOutput::Template(line) = engine.eval(&mut record)? {
+        println!("{}", line);
     }
 }
 ```
 
-Ad-hoc compiled expressions are also supported:
+### Filtering, Modifying INFO Fields, and Writing BCF
+
+Omit `.template(...)` to get `EvalOutput::Passed` for passing records, use `engine.output_header()` to initialize the `bcf::Writer` with any prelude header changes, and call `writer.translate(&mut record)` before writing:
+
+```rust
+use vcfexpress::rust_htslib::bcf::{self, Read};
+use vcfexpress::{Engine, EvalOutput};
+
+let mut reader = bcf::Reader::from_path("input.vcf")?;
+let mut engine = Engine::builder(reader.header())
+    .prelude_code(r#"
+        header.add_info({ ID: "DP2", Number: "1", Type: "Integer", Description: "Double DP" });
+    "#)
+    .filter("variant.qual > 30 && variant.info('DP') > 10")
+    .set_info("DP2", "variant.info('DP') * 2")
+    .build()?;
+
+let mut writer = bcf::Writer::from_path(
+    "output.bcf",
+    &engine.output_header(),
+    false,
+    bcf::Format::Bcf,
+)?;
+
+for record in reader.records() {
+    let mut record = record?;
+    if matches!(engine.eval(&mut record)?, EvalOutput::Passed) {
+        writer.translate(&mut record);
+        writer.write(&record)?;
+    }
+}
+```
+
+### Ad-hoc Compiled Expressions
 
 ```rust
 let expr = engine.compile("variant.info('DP') >= 20")?;

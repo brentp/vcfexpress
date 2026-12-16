@@ -15,8 +15,17 @@ See [js-api.md](js-api.md) for the full JavaScript and Rust library API referenc
 
 # Rust Library Usage
 
+Add `vcfexpress` with `default-features = false` to avoid pulling in CLI-only dependencies (`clap`, `env_logger`, `mimalloc`):
+
+```toml
+[dependencies]
+vcfexpress = { version = "0.4", default-features = false }
+```
+
+Filter and format records with a template:
+
 ```rust
-use rust_htslib::bcf::{self, Read};
+use vcfexpress::rust_htslib::bcf::{self, Read};
 use vcfexpress::{Engine, EvalOutput};
 
 let mut reader = bcf::Reader::from_path("input.vcf")?;
@@ -30,6 +39,37 @@ for record in reader.records() {
     let mut record = record?;
     if let EvalOutput::Template(line) = engine.eval(&mut record)? {
         println!("{}", line);
+    }
+}
+```
+
+Or filter, modify headers/INFO fields, and write matching variants to BCF:
+
+```rust
+use vcfexpress::rust_htslib::bcf::{self, Read};
+use vcfexpress::{Engine, EvalOutput};
+
+let mut reader = bcf::Reader::from_path("input.vcf")?;
+let mut engine = Engine::builder(reader.header())
+    .prelude_code(r#"
+        header.add_info({ ID: "DP2", Number: "1", Type: "Integer", Description: "Double DP" });
+    "#)
+    .filter("variant.qual > 30 && variant.info('DP') > 10")
+    .set_info("DP2", "variant.info('DP') * 2")
+    .build()?;
+
+let mut writer = bcf::Writer::from_path(
+    "output.bcf",
+    &engine.output_header(),
+    false,
+    bcf::Format::Bcf,
+)?;
+
+for record in reader.records() {
+    let mut record = record?;
+    if matches!(engine.eval(&mut record)?, EvalOutput::Passed) {
+        writer.translate(&mut record);
+        writer.write(&record)?;
     }
 }
 ```
@@ -59,91 +99,70 @@ vcfexpress filter -p prelude.js -e 'variant.format("AD")[0][1] > 0' \
     -s 'af_copy=variant.info("AF", 0)' input.vcf > output.vcf
 ```
 
-```lua
-variant.chrom -> string
-variant.REF (get/set) -> string
-variant.ALT (get/set) -> vec<string>
-variant.id (get/set) -> string
-variant.start -> integer
-variant.stop -> integer
-variant.pos (get/set) -> integer -- 0-based
-variant.qual (get/set) -> number
-variant.filters (get/set) -> vec<string>
-variant.FILTER (get/set) -> string (only first one reported)
-variant.genotypes -> vec<Genotype>
-variant:format("field_name") -> vec<string|number>
--- optional 0-based 2nd arg to info() gets just the desired index.
-variant:info("field_name") -> number|string|bool|vec<number|string|bool>
--- useful to pprint(variant:sample("mysample")) to see available fields.
-variant:sample("sample_name") -> table<string=any>
--- get all samples at once, more efficient than calling sample() multiple times
-variant:samples() -> table<sample_name=table<string=any>> -- e.g. s = variant:samples(); s.NA12878.DP
-tostring(variant) -> string -- tab-delimited vcf/variant output.
+```js
+// Variant properties & methods
+variant.chrom           // string (readonly)
+variant.REF             // string (get/set)
+variant.ALT             // string[] (get/set)
+variant.id              // string (get/set)
+variant.start           // number (readonly, 0-based)
+variant.stop            // number (readonly)
+variant.pos             // number (get/set, 0-based)
+variant.qual            // number (get/set)
+variant.filters         // string[] (get/set)
+variant.FILTER          // string | null (get/set, first filter)
+variant.genotypes       // Genotypes (array-like, 0-based)
+variant.format("DP")    // Int32Array | Float32Array | TypedArray[] | string[] | null
+variant.info("AF", 0)   // number | string | boolean | array | null (optional 0-based index)
+variant.sample("S1")    // lazy object of FORMAT fields for one sample (with GT, phase, alts)
+variant.samples()       // { [sampleName]: { ... } } for all samples (optional field subset)
+variant.copy()          // owned, independent copy safe to retain across variants
+String(variant)         // tab-delimited VCF line
 
-genotypes = variant.genotypes
-genotype = genotypes[i] -- get single genotype for 1 sample
-tostring(genotype) -- e.g. "0/1"
-genotype.alts -- integer for number of non-zero, non-unknown alleles
+// Genotypes (0-based)
+const gt = variant.genotypes[0]; // Genotype for sample 0
+String(gt);                      // e.g. "0/1", "0|1", "./."
+gt.alts;                         // count of non-ref, non-missing alleles
+gt.length;                       // ploidy
+gt[0].phased;                    // boolean
+gt[0].allele;                    // number | null (0 = ref, 1 = first alt, null = missing)
 
-allele = genotype[1]
-allele.phased -> bool
-allele.allele -> integer e.g. 0 for "0" allele
+// Header (mutable in prelude, read-only during variant evaluation)
+header.samples;                  // string[] (get/set; setting subsets samples)
+header.info_get("DP");           // { ID, Number, Type, Description, ... } | null
+header.format_get("AD");         // { ID, Number, Type, Description, ... } | null
+header.add_info({ ID: "NEW", Number: "1", Type: "Integer", Description: "..." });
+header.add_format({ ID: "NEW", Number: "1", Type: "Integer", Description: "..." });
+header.add_filter({ ID: "LowQual", Description: "Qual less than 50" });
 
-header.samples (set/get) -> vec<string> -- TODO: allow setting samples before iteration.
-header:info_get("DP") -> table<string,string>
-header:format_get("AD") -> table<string,string>
-
--- these header:add_* are available only in the prelude. currently only Number=1 is supported.
-header:add_info({Type="Integer", Number=1, Description="asdf", ID="new field"})
-header:add_format({Type="Integer", Number=1, Description="xyz", ID="new format field"})
-header:add_filter({ID="LowQual", Description="Qual less than 50"})
-
-sample = variant:sample("NA12878")
-sample.DP -- any fields in the row are available. special case for GT. use pprint to see structure:
-pprint(sample)
---[[
-{  .GQ = 63,
-  .DP = 23,
-  .GT = { -- GT gives index into alt alles (or -1 for .)
-    [1] = 0,
-    [2] = 1},
-  .AD = {
-    [1] = 23,
-    [2] = 0},
-  .PL = {
-    [1] = 0,
-    [2] = 63,
-    [3] = 945},
-  -- this is the genotype phase.  so with GT, this is 0|1
-  .phase = {
-    [1] = false,
-    [2] = true}}
---]]
+// Built-in helpers: print, console.{log,warn,error}, pprint, map, filter, all, any
+const s = variant.sample("NA12878");
+pprint(s);
 ```
 
 # Usage
 
 ```
-Filter a VCF/BCF and optionally print by template expression. If no template is given the output will be VCF/BCF
+Filter a VCF/BCF and optionally print by JavaScript template expression. If no template is given the output will be VCF/BCF
 
 Usage: vcfexpress filter [OPTIONS] <PATH>
 
 Arguments:
-  <PATH>  Path to input VCF or BCF file
+  <PATH>  Path to input VCF or BCF file (use '-' for stdin)
 
 Options:
   -e, --expression <EXPRESSION>
-          boolean Lua expression(s) to filter the VCF or BCF file
+          Boolean JavaScript expression(s) to filter the VCF or BCF file
   -s, --set-expression <SET_EXPRESSION>
-          expression(s) to set existing INFO field(s) (new ones can be added in prelude) e.g. --set-expression "AFmax=math.max(variant:info('AF'), variant:info('AFx'))"
+          Expression(s) to set existing INFO field(s) (new ones can be added in prelude), e.g. --set-expression "AFmax=Math.max(variant.info('AF'), variant.info('AFx'))"
   -t, --template <TEMPLATE>
-          template expression in luau: https://luau-lang.org/syntax#string-interpolation. e.g. '{variant.chrom}:{variant.pos}'
-  -p, --lua-prelude <LUA_PRELUDE>
-          File(s) containing lua(u) code to run once before any variants are processed. `header` is available here to access or modify the header
+          JavaScript template expression, e.g. '${variant.chrom}:${variant.pos}'
+  -p, --js-prelude <JS_PRELUDE>
+          File(s) containing JavaScript code to run once before any variants are processed. `header` is available here to access or modify the header
   -o, --output <OUTPUT>
           Optional output file. Default is stdout
-  -b, --sandbox
-          Run lua code in https://luau.org/sandbox
   -h, --help
           Print help
+  -V, --version
+          Print version
 ```
