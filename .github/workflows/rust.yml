@@ -41,14 +41,10 @@ jobs:
           -w /work \
           -e CARGO_TERM_COLOR=always \
           -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
-          -e LIBCLANG_PATH=/usr/lib \
-          rust:alpine sh -euxc '
-            apk add --no-cache \
-              musl-dev gcc g++ make cmake perl \
-              clang-dev llvm-dev pkgconf linux-headers \
-              curl autoconf automake
+          -e BINDGEN_EXTRA_CLANG_ARGS="--target=x86_64-unknown-linux-musl -isystem /usr/local/musl/x86_64-unknown-linux-musl/include" \
+          messense/rust-musl-cross:x86_64-musl bash -euxc '
             cargo build --release --target x86_64-unknown-linux-musl
-            strip target/x86_64-unknown-linux-musl/release/vcfexpress
+            x86_64-unknown-linux-musl-strip target/x86_64-unknown-linux-musl/release/vcfexpress
           '
 
     - name: Verify static binary
@@ -58,7 +54,7 @@ jobs:
         file vcfexpress-linux-x86_64
         file vcfexpress-linux-x86_64 | grep -E "statically linked|static-pie linked"
         ./vcfexpress-linux-x86_64 --version
-        printf '##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t100\t.\tA\tG\t50\tPASS\t.\nchr1\t200\t.\tC\tT\t10\tPASS\t.\n' \
+        printf '##fileformat=VCFv4.2\n##contig=<ID=chr1>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t100\t.\tA\tG\t50\tPASS\t.\nchr1\t200\t.\tC\tT\t10\tPASS\t.\n' \
           | ./vcfexpress-linux-x86_64 filter -e 'variant.qual > 20' -t '${variant.chrom}:${variant.REF}>${variant.ALT[0]}' - \
           | grep -qx 'chr1:A>G'
         sha256sum vcfexpress-linux-x86_64 > vcfexpress-linux-x86_64.sha256
